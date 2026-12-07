@@ -43,6 +43,10 @@ func CommandRiskWarning(command string) string {
 }
 
 func FormatCommandProposal(command string, theme ui.Theme) (string, error) {
+	return FormatCommandProposalWithSandbox(command, "", theme)
+}
+
+func FormatCommandProposalWithSandbox(command, backend string, theme ui.Theme) (string, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", errors.New("command is empty")
 	}
@@ -50,14 +54,22 @@ func FormatCommandProposal(command string, theme ui.Theme) (string, error) {
 	if warn := CommandRiskWarning(command); warn != "" {
 		body += "\n" + theme.Bold(theme.Red(warn))
 	}
-	return ui.RenderOpenFrame("Proposal: run_command", body, theme.Yellow, theme), nil
+	title := "Proposal: run_command"
+	if strings.TrimSpace(backend) != "" {
+		title = fmt.Sprintf("Proposal: run_command [sandbox: %s]", ui.SanitizeInline(backend))
+	}
+	return ui.RenderOpenFrame(title, body, theme.Yellow, theme), nil
 }
 
 func RunCommand(ctx context.Context, root, command string) (string, error) {
-	return runCommandWithTimeout(ctx, root, command, CommandTimeout)
+	return RunCommandWithSandbox(ctx, root, command, sandbox.Executor{Backend: sandbox.BackendOff})
 }
 
-func runCommandWithTimeout(ctx context.Context, root, command string, timeout time.Duration) (string, error) {
+func RunCommandWithSandbox(ctx context.Context, root, command string, execCfg sandbox.Executor) (string, error) {
+	return runCommandWithTimeout(ctx, root, command, CommandTimeout, execCfg)
+}
+
+func runCommandWithTimeout(ctx context.Context, root, command string, timeout time.Duration, execCfg sandbox.Executor) (string, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", errors.New("command is empty")
 	}
@@ -69,9 +81,12 @@ func runCommandWithTimeout(ctx context.Context, root, command string, timeout ti
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "sh", "-c", command)
-	cmd.Dir = realRoot
-	cmd.Env = scrubbedEnv(os.Environ())
+	cmd, cleanup, err := execCfg.Command(cmdCtx, realRoot, command, scrubbedEnv(os.Environ()))
+	if err != nil {
+		return "", fmt.Errorf("prepare command: %w", err)
+	}
+	defer cleanup()
+
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -138,7 +153,14 @@ func (l *limitedBuffer) String() string {
 func isSensitiveEnvKey(key string) bool {
 	upper := strings.ToUpper(key)
 	switch upper {
-	case "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "AWS_SESSION_TOKEN":
+	case "GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"DATABASE_URL",
+		"AWS_SESSION_TOKEN",
+		"SSH_AUTH_SOCK",
+		"GPG_AGENT_INFO",
+		"DBUS_SESSION_BUS_ADDRESS":
 		return true
 	}
 	sensitiveSuffixes := []string{
