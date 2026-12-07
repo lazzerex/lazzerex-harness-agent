@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
@@ -20,30 +19,38 @@ import (
 
 const (
 	systemPrompt = "You are a coding assistant working inside one fixed working directory. " +
-		"Use only the provided tools (list_dir, read_file, search_files, write_file, edit_file, run_command). " +
+		"Use only the provided tools (list_dir, read_file, glob_files, search_files, read_output, write_file, edit_file, run_command). " +
+		"Use glob_files and search_files to locate code, and pass start_line/end_line to read_file for large files. " +
 		"Prefer edit_file for small targeted edits to existing files instead of rewriting whole files with write_file. " +
 		"Always use relative paths within the working directory. " +
 		"Never invent or assume tool results. " +
 		"When an action is denied by the user or a tool returns an error, state that plainly."
 	compactPrompt    = "Summarize our conversation so far in concise bullet points. Preserve key file paths, code changes, decisions, denials, and pending tasks. Do not call tools."
 	DeniedToolResult = "The user denied this action."
+	inlineShuntLimit = 6 * 1024
 )
 
 type GenerateFunc func(ctx context.Context, history []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 
 type Agent struct {
-	Generate  GenerateFunc
-	GetModel  func() string
-	SetModel  func(string)
-	Model     string
-	Workdir   string
-	MaxSteps  int
-	Reader    *bufio.Reader
-	Out       io.Writer
-	Theme     ui.Theme
-	APIKey    string
-	Turns     int
-	ToolCalls int
+	Generate         GenerateFunc
+	GetModel         func() string
+	SetModel         func(string)
+	Model            string
+	Workdir          string
+	MaxSteps         int
+	MaxContextTokens int
+	Reader           *bufio.Reader
+	Out              io.Writer
+	Theme            ui.Theme
+	APIKey           string
+	Turns            int
+	ToolCalls        int
+	Usage            SessionUsage
+	Outputs          *tools.OutputStore
+	Checkpoints      *CheckpointStack
+	workspaceContext string
+	workspaceLoaded  bool
 }
 
 func (a *Agent) ActiveModel() string {
@@ -60,9 +67,36 @@ func (a *Agent) UpdateModel(model string) {
 	}
 }
 
+func (a *Agent) CurrentContextTokens(history []*genai.Content) (int, bool) {
+	if len(history) == 0 {
+		return 0, a.Usage.HasRealUsage
+	}
+	if a.Usage.HasRealUsage && a.Usage.LastPromptTokens > 0 {
+		return a.Usage.LastPromptTokens, true
+	}
+	return EstimateHistoryTokens(history), false
+}
+
+func (a *Agent) ResetWorkspaceContext() {
+	a.workspaceContext = ""
+	a.workspaceLoaded = false
+}
+
+func (a *Agent) ensureWorkspaceContext() string {
+	if !a.workspaceLoaded {
+		a.workspaceContext = LoadWorkspaceContext(a.Workdir)
+		a.workspaceLoaded = true
+	}
+	return a.workspaceContext
+}
+
 func (a *Agent) generateConfig() *genai.GenerateContentConfig {
+	prompt := systemPrompt
+	if ctxBlock := a.ensureWorkspaceContext(); ctxBlock != "" {
+		prompt += "\n\n" + ctxBlock
+	}
 	return &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText(systemPrompt, genai.RoleUser),
+		SystemInstruction: genai.NewContentFromText(prompt, genai.RoleUser),
 		Tools:             tools.Definitions(),
 	}
 }
@@ -75,6 +109,19 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 	genConfig := a.generateConfig()
 
 	for step := 0; step < a.MaxSteps; step++ {
+		if a.MaxContextTokens > 0 {
+			curTokens, _ := a.CurrentContextTokens(workHistory)
+			if est := EstimateHistoryTokens(workHistory); est > curTokens {
+				curTokens = est
+			}
+			prunedHistory, prunedCount := PruneHistory(workHistory, a.MaxContextTokens, curTokens)
+			if prunedCount > 0 {
+				workHistory = prunedHistory
+				a.Usage.PrunedOutputs += prunedCount
+				fmt.Fprintf(a.Out, "%s\n", a.Theme.Dim(fmt.Sprintf("pruned %d stale tool outputs to fit context budget", prunedCount)))
+			}
+		}
+
 		sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
 		resp, err := a.Generate(turnCtx, workHistory, genConfig)
 		sp.Stop()
@@ -88,6 +135,8 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 			fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Red("Error:")), safeErr)
 			return history
 		}
+
+		a.Usage.Record(llm.ExtractUsage(resp))
 
 		if modelContent := llm.ResponseContent(resp); modelContent != nil {
 			workHistory = append(workHistory, modelContent)
@@ -150,6 +199,7 @@ func (a *Agent) CompactHistory(ctx context.Context, history []*genai.Content) ([
 		}
 		return history, llm.RedactSecret(err, a.APIKey)
 	}
+	a.Usage.Record(llm.ExtractUsage(resp))
 	summary := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
 	if summary == "" {
 		return history, fmt.Errorf("empty compaction summary")
@@ -158,150 +208,8 @@ func (a *Agent) CompactHistory(ctx context.Context, history []*genai.Content) ([
 		genai.NewContentFromText("Previous conversation summary:", genai.RoleUser),
 		genai.NewContentFromText(summary, genai.RoleModel),
 	}
+	a.Usage.LastPromptTokens = EstimateHistoryTokens(compacted)
 	return compacted, nil
-}
-
-func (a *Agent) logToolResult(icon, label, result string, err error, elapsed time.Duration) string {
-	dur := ui.FormatDurationShort(elapsed)
-	if err != nil {
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Dim("· error ("+dur+")"))
-		return "ERROR: " + err.Error()
-	}
-	summary := ui.SummarizeOutput(result)
-	fmt.Fprintf(a.Out, "%s %s %s\n", icon, label, a.Theme.Dim(fmt.Sprintf("· %s (%s)", summary, dur)))
-	return result
-}
-
-func (a *Agent) runApprovalTool(label, proposal string, propErr error, exec func() (string, error)) string {
-	if propErr != nil {
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
-		return "ERROR: " + propErr.Error()
-	}
-	approved, err := ui.AskApproval(a.Reader, a.Out, a.Theme, proposal)
-	if err != nil {
-		return "ERROR: read approval: " + err.Error()
-	}
-	if !approved {
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
-		return DeniedToolResult
-	}
-	start := time.Now()
-	res, err := exec()
-	return a.logToolResult(a.Theme.Green("✔"), label, res, err, time.Since(start))
-}
-
-func (a *Agent) handleToolCall(ctx context.Context, call *genai.FunctionCall) string {
-	switch call.Name {
-	case "list_dir":
-		path, ok := optionalStringArg(call.Args, "path")
-		if !ok {
-			return "ERROR: invalid path argument"
-		}
-		display := path
-		if strings.TrimSpace(display) == "" {
-			display = "."
-		}
-		start := time.Now()
-		res, err := tools.ListDir(a.Workdir, path)
-		return a.logToolResult(a.Theme.Cyan("●"), fmt.Sprintf("%s %q", a.Theme.Bold("list_dir"), ui.SanitizeInline(display)), res, err, time.Since(start))
-
-	case "read_file":
-		path, ok := requiredStringArg(call.Args, "path")
-		if !ok {
-			return "ERROR: missing or invalid path argument"
-		}
-		start := time.Now()
-		res, err := tools.ReadFile(a.Workdir, path)
-		return a.logToolResult(a.Theme.Cyan("●"), fmt.Sprintf("%s %q", a.Theme.Bold("read_file"), ui.SanitizeInline(path)), res, err, time.Since(start))
-
-	case "search_files":
-		query, ok := requiredStringArg(call.Args, "query")
-		if !ok {
-			return "ERROR: missing or invalid query argument"
-		}
-		path, ok := optionalStringArg(call.Args, "path")
-		if !ok {
-			return "ERROR: invalid path argument"
-		}
-		displayPath := path
-		if strings.TrimSpace(displayPath) == "" {
-			displayPath = "."
-		}
-		start := time.Now()
-		res, err := tools.SearchFiles(a.Workdir, query, path)
-		label := fmt.Sprintf("%s %q in %q", a.Theme.Bold("search_files"), ui.SanitizeInline(query), ui.SanitizeInline(displayPath))
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, time.Since(start))
-
-	case "write_file":
-		path, ok := requiredStringArg(call.Args, "path")
-		if !ok {
-			return "ERROR: missing or invalid path argument"
-		}
-		content, ok := requiredStringArg(call.Args, "content")
-		if !ok {
-			return "ERROR: missing or invalid content argument"
-		}
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("write_file"), ui.SanitizeInline(path))
-		proposal, snap, propErr := tools.FormatWriteProposal(a.Workdir, path, content, a.Theme)
-		return a.runApprovalTool(label, proposal, propErr, func() (string, error) {
-			return tools.WriteFileChecked(a.Workdir, path, content, snap)
-		})
-
-	case "edit_file":
-		path, ok := requiredStringArg(call.Args, "path")
-		if !ok {
-			return "ERROR: missing or invalid path argument"
-		}
-		oldText, ok := requiredStringArg(call.Args, "old_text")
-		if !ok {
-			return "ERROR: missing or invalid old_text argument"
-		}
-		newText, ok := requiredStringArg(call.Args, "new_text")
-		if !ok {
-			return "ERROR: missing or invalid new_text argument"
-		}
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("edit_file"), ui.SanitizeInline(path))
-		proposal, snap, propErr := tools.FormatEditProposal(a.Workdir, path, oldText, newText, a.Theme)
-		return a.runApprovalTool(label, proposal, propErr, func() (string, error) {
-			return tools.EditFileChecked(a.Workdir, path, oldText, newText, snap)
-		})
-
-	case "run_command":
-		command, ok := requiredStringArg(call.Args, "command")
-		if !ok {
-			return "ERROR: missing or invalid command argument"
-		}
-		label := a.Theme.Bold("run_command")
-		proposal, propErr := tools.FormatCommandProposal(command, a.Theme)
-		return a.runApprovalTool(label, proposal, propErr, func() (string, error) {
-			sp := ui.StartSpinner(a.Out, a.Theme, "Running command...")
-			res, err := tools.RunCommand(ctx, a.Workdir, command)
-			sp.Stop()
-			return res, err
-		})
-
-	default:
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· unknown tool"))
-		return fmt.Sprintf("ERROR: unknown tool %q", call.Name)
-	}
-}
-
-func requiredStringArg(args map[string]any, key string) (string, bool) {
-	raw, exists := args[key]
-	if !exists || raw == nil {
-		return "", false
-	}
-	val, ok := raw.(string)
-	return val, ok
-}
-
-func optionalStringArg(args map[string]any, key string) (string, bool) {
-	raw, exists := args[key]
-	if !exists || raw == nil {
-		return "", true
-	}
-	val, ok := raw.(string)
-	return val, ok
 }
 
 func EstimateHistoryTokens(history []*genai.Content) int {
