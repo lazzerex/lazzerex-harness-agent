@@ -70,8 +70,8 @@ func TestAgentMultiStepFlowWithApprovedWrite(t *testing.T) {
 		Reader:   bufio.NewReader(strings.NewReader("y\n")),
 		Out:      &out,
 		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			if cfg == nil || len(cfg.Tools) != 1 || len(cfg.Tools[0].FunctionDeclarations) != 6 {
-				t.Fatalf("expected 6 tool declarations in config")
+			if cfg == nil || len(cfg.Tools) != 1 || len(cfg.Tools[0].FunctionDeclarations) != 8 {
+				t.Fatalf("expected 8 tool declarations in config")
 			}
 			step++
 			switch step {
@@ -391,6 +391,130 @@ func TestRunChatLoopResetAndExit(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Conversation history cleared.") {
 		t.Fatalf("expected reset confirmation, got %q", out.String())
+	}
+}
+
+func TestAgentReadFileRangeGlobAndWorkspaceContext(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "AGENTS.md"), []byte("Always run tests.\n"), 0o644); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "code.py"), []byte("a = 1\nb = 2\nc = 3\n"), 0o644); err != nil {
+		t.Fatalf("write code.py: %v", err)
+	}
+
+	step := 0
+	var seenSys string
+	var out bytes.Buffer
+	ag := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 6,
+		Reader:   bufio.NewReader(strings.NewReader("")),
+		Out:      &out,
+		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+			step++
+			if step == 1 {
+				if cfg != nil && cfg.SystemInstruction != nil && len(cfg.SystemInstruction.Parts) > 0 {
+					seenSys = cfg.SystemInstruction.Parts[0].Text
+				}
+				return toolCallResponse("g1", "glob_files", map[string]any{"pattern": "*.py"}), nil
+			}
+			if step == 2 {
+				_, res := lastToolOutput(t, history)
+				if res != "code.py" {
+					t.Fatalf("glob_files output = %q, want code.py", res)
+				}
+				return toolCallResponse("r1", "read_file", map[string]any{"path": "code.py", "start_line": float64(2), "end_line": float64(3)}), nil
+			}
+			_, res := lastToolOutput(t, history)
+			if res != "2: b = 2\n3: c = 3" {
+				t.Fatalf("sliced read_file output = %q", res)
+			}
+			resp := textResponse("Inspected lines 2-3.")
+			resp.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     150,
+				CandidatesTokenCount: 25,
+				TotalTokenCount:      175,
+			}
+			return resp, nil
+		},
+	}
+
+	history := ag.RunTurn(context.Background(), nil, "find and read python file")
+	if !strings.Contains(seenSys, "Always run tests.") || !strings.Contains(seenSys, "code.py") {
+		t.Fatalf("system prompt missing workspace context:\n%s", seenSys)
+	}
+	tokens, exact := ag.CurrentContextTokens(history)
+	if !exact || tokens != 150 {
+		t.Fatalf("CurrentContextTokens = (%d, %v), want (150, true)", tokens, exact)
+	}
+}
+
+func TestPruneHistoryStubsOldBulkyToolOutputs(t *testing.T) {
+	bigOutput := strings.Repeat("x", 1200)
+	history := []*genai.Content{
+		genai.NewContentFromText("turn 1", genai.RoleUser),
+		genai.NewContentFromParts([]*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{Name: "read_file", Response: map[string]any{"output": bigOutput}}},
+		}, genai.RoleUser),
+	}
+	for i := 0; i < keepRecentMessages; i++ {
+		history = append(history, genai.NewContentFromText("recent", genai.RoleModel))
+	}
+
+	pruned, count := PruneHistory(history, 100, 500)
+	if count != 1 {
+		t.Fatalf("pruned count = %d, want 1", count)
+	}
+	got, _ := pruned[1].Parts[0].FunctionResponse.Response["output"].(string)
+	if !strings.HasPrefix(got, "[pruned tool output: read_file,") {
+		t.Fatalf("expected pruned stub, got %q", got)
+	}
+	orig, _ := history[1].Parts[0].FunctionResponse.Response["output"].(string)
+	if orig != bigOutput {
+		t.Fatal("PruneHistory must not mutate input history slice")
+	}
+}
+
+func TestAgentUndoRevertsEditAndCreation(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write app.txt: %v", err)
+	}
+
+	step := 0
+	var out bytes.Buffer
+	ag := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 6,
+		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+			step++
+			switch step {
+			case 1:
+				return toolCallResponse("e1", "edit_file", map[string]any{"path": "app.txt", "old_text": "v1", "new_text": "v2"}), nil
+			case 2:
+				return toolCallResponse("w1", "write_file", map[string]any{"path": "new.txt", "content": "fresh\n"}), nil
+			default:
+				return textResponse("Done."), nil
+			}
+		},
+	}
+
+	script := "update files\ny\ny\n/undo\n/undo\n/undo\n/exit\n"
+	if err := RunChatLoop(context.Background(), ag, strings.NewReader(script), &out); err != nil {
+		t.Fatalf("RunChatLoop: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(workdir, "new.txt")); !os.IsNotExist(err) {
+		t.Fatal("first /undo should remove newly created new.txt")
+	}
+	data, err := os.ReadFile(filepath.Join(workdir, "app.txt"))
+	if err != nil || string(data) != "v1\n" {
+		t.Fatalf("second /undo should restore app.txt to v1, got (%q, %v)", string(data), err)
+	}
+	logged := out.String()
+	if !strings.Contains(logged, `Undid creation of "new.txt"`) || !strings.Contains(logged, `Undid edit: "app.txt"`) || !strings.Contains(logged, "nothing to undo") {
+		t.Fatalf("unexpected undo output:\n%s", logged)
 	}
 }
 
