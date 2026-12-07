@@ -21,7 +21,7 @@ func Definitions() []*genai.Tool {
 				},
 				{
 					Name:        "read_file",
-					Description: "Read a text file inside the working directory (up to 100 KB). Rejects binary files.",
+					Description: "Read a text file inside the working directory with line numbers (up to 400 lines or 100 KB per call). Optionally pass start_line and end_line (1-indexed, inclusive) to read a slice. Rejects binary files.",
 					Parameters: &genai.Schema{
 						Type: genai.TypeObject,
 						Properties: map[string]*genai.Schema{
@@ -29,8 +29,34 @@ func Definitions() []*genai.Tool {
 								Type:        genai.TypeString,
 								Description: "Relative file path inside the working directory.",
 							},
+							"start_line": {
+								Type:        genai.TypeInteger,
+								Description: "Optional 1-indexed start line (inclusive).",
+							},
+							"end_line": {
+								Type:        genai.TypeInteger,
+								Description: "Optional 1-indexed end line (inclusive).",
+							},
 						},
 						Required: []string{"path"},
+					},
+				},
+				{
+					Name:        "glob_files",
+					Description: "Find files matching a glob pattern (supports *, ?, and **) inside the working directory. Skips symlinks, .git, and .env files.",
+					Parameters: &genai.Schema{
+						Type: genai.TypeObject,
+						Properties: map[string]*genai.Schema{
+							"pattern": {
+								Type:        genai.TypeString,
+								Description: "Glob pattern such as '*.go', 'src/**/*.py', or 'test_*.py'.",
+							},
+							"path": {
+								Type:        genai.TypeString,
+								Description: "Optional relative subdirectory to search inside. Defaults to '.'.",
+							},
+						},
+						Required: []string{"pattern"},
 					},
 				},
 				{
@@ -49,6 +75,28 @@ func Definitions() []*genai.Tool {
 							},
 						},
 						Required: []string{"query"},
+					},
+				},
+				{
+					Name:        "read_output",
+					Description: "Read a line-numbered slice from a previously shunted large tool output by its ID (for example 'out-1').",
+					Parameters: &genai.Schema{
+						Type: genai.TypeObject,
+						Properties: map[string]*genai.Schema{
+							"id": {
+								Type:        genai.TypeString,
+								Description: "Stored output identifier such as 'out-1'.",
+							},
+							"start_line": {
+								Type:        genai.TypeInteger,
+								Description: "Optional 1-indexed start line (inclusive).",
+							},
+							"end_line": {
+								Type:        genai.TypeInteger,
+								Description: "Optional 1-indexed end line (inclusive).",
+							},
+						},
+						Required: []string{"id"},
 					},
 				},
 				{
