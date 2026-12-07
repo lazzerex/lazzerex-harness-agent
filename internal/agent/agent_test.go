@@ -518,6 +518,132 @@ func TestAgentUndoRevertsEditAndCreation(t *testing.T) {
 	}
 }
 
+func TestAgentPlanModeMasksSchemaAndBlocksForcedMutatingCalls(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "note.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+
+	var planToolNames []string
+	var askToolCount int
+	var seenWriteErr, seenCmdErr string
+	step := 0
+	var out bytes.Buffer
+
+	ag := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 8,
+		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+			step++
+			switch step {
+			case 1:
+				for _, decl := range cfg.Tools[0].FunctionDeclarations {
+					planToolNames = append(planToolNames, decl.Name)
+				}
+				return toolCallResponse("r1", "read_file", map[string]any{"path": "note.txt"}), nil
+			case 2:
+				return toolCallResponse("w1", "write_file", map[string]any{"path": "blocked.txt", "content": "nope"}), nil
+			case 3:
+				_, seenWriteErr = lastToolOutput(t, history)
+				return toolCallResponse("c1", "run_command", map[string]any{"command": "touch ran.txt"}), nil
+			case 4:
+				_, seenCmdErr = lastToolOutput(t, history)
+				return textResponse("Planned safely."), nil
+			default:
+				askToolCount = len(cfg.Tools[0].FunctionDeclarations)
+				return textResponse("Back in ask mode."), nil
+			}
+		},
+	}
+
+	script := "/mode plan\ninspect and plan\n/mode ask\nready\n/exit\n"
+	if err := RunChatLoop(context.Background(), ag, strings.NewReader(script), &out); err != nil {
+		t.Fatalf("RunChatLoop: %v", err)
+	}
+
+	if len(planToolNames) != 5 {
+		t.Fatalf("plan mode tool count = %d (%v), want 5", len(planToolNames), planToolNames)
+	}
+	for _, forbidden := range []string{"write_file", "edit_file", "run_command"} {
+		for _, got := range planToolNames {
+			if got == forbidden {
+				t.Fatalf("plan mode exposed mutating tool %q", forbidden)
+			}
+		}
+	}
+	if !strings.Contains(seenWriteErr, "disabled in plan mode") {
+		t.Fatalf("expected plan mode write block, got %q", seenWriteErr)
+	}
+	if !strings.Contains(seenCmdErr, "disabled in plan mode") {
+		t.Fatalf("expected plan mode command block, got %q", seenCmdErr)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "blocked.txt")); !os.IsNotExist(err) {
+		t.Fatal("plan mode must not allow write_file to create files")
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "ran.txt")); !os.IsNotExist(err) {
+		t.Fatal("plan mode must not allow run_command to execute")
+	}
+	if askToolCount != 8 {
+		t.Fatalf("ask mode tool count = %d, want 8", askToolCount)
+	}
+	if !strings.Contains(out.String(), "[plan] ") {
+		t.Fatalf("expected [plan] badge in output:\n%s", out.String())
+	}
+}
+
+func TestAgentCommandSessionAllowRulesAndRiskyRejection(t *testing.T) {
+	workdir := t.TempDir()
+	step := 0
+	var secondRes, chainedRes, riskyRes string
+	var out bytes.Buffer
+
+	ag := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 8,
+		Reader:   bufio.NewReader(strings.NewReader("a\nn\na\n")),
+		Out:      &out,
+		Generate: func(_ context.Context, history []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+			step++
+			switch step {
+			case 1:
+				return toolCallResponse("c1", "run_command", map[string]any{"command": "echo ok"}), nil
+			case 2:
+				return toolCallResponse("c2", "run_command", map[string]any{"command": "  echo ok  "}), nil
+			case 3:
+				_, secondRes = lastToolOutput(t, history)
+				return toolCallResponse("c3", "run_command", map[string]any{"command": "echo ok && touch pwned"}), nil
+			case 4:
+				_, chainedRes = lastToolOutput(t, history)
+				return toolCallResponse("c4", "run_command", map[string]any{"command": "sudo rm -rf /tmp/never"}), nil
+			default:
+				_, riskyRes = lastToolOutput(t, history)
+				return textResponse("Done."), nil
+			}
+		},
+	}
+
+	ag.RunTurn(context.Background(), nil, "run commands")
+
+	if !strings.Contains(secondRes, "exit_code: 0") || !strings.Contains(secondRes, "ok") {
+		t.Fatalf("expected second exact command to auto-run, got %q", secondRes)
+	}
+	if chainedRes != DeniedToolResult {
+		t.Fatalf("chained command must not match exact allow rule, got %q", chainedRes)
+	}
+	if riskyRes != DeniedToolResult {
+		t.Fatalf("risky command must reject 'a' approval, got %q", riskyRes)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "pwned")); !os.IsNotExist(err) {
+		t.Fatal("denied chained command must not execute")
+	}
+	if ag.Policy.AllowedCommandCount() != 1 {
+		t.Fatalf("AllowedCommandCount = %d, want 1", ag.Policy.AllowedCommandCount())
+	}
+	if !strings.Contains(out.String(), "session allow") {
+		t.Fatalf("expected session allow indicator in output:\n%s", out.String())
+	}
+}
+
 func BenchmarkAgentTurnMockedTools(b *testing.B) {
 	root := b.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "main.py"), []byte("print('hello')\n"), 0o644); err != nil {
