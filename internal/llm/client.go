@@ -137,6 +137,26 @@ func extractAPIError(err error) (int, string, bool) {
 	return 0, "", false
 }
 
+type Usage struct {
+	PromptTokens int
+	OutputTokens int
+	CachedTokens int
+	TotalTokens  int
+}
+
+func ExtractUsage(resp *genai.GenerateContentResponse) Usage {
+	if resp == nil || resp.UsageMetadata == nil {
+		return Usage{}
+	}
+	m := resp.UsageMetadata
+	return Usage{
+		PromptTokens: int(m.PromptTokenCount),
+		OutputTokens: int(m.CandidatesTokenCount),
+		CachedTokens: int(m.CachedContentTokenCount),
+		TotalTokens:  int(m.TotalTokenCount),
+	}
+}
+
 func ResponseContent(resp *genai.GenerateContentResponse) *genai.Content {
 	if resp == nil {
 		return nil
