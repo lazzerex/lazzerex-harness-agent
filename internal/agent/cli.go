@@ -42,8 +42,9 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 		lines = append(lines,
 			"",
 			theme.Bold("Tools:"),
-			"  auto:  list_dir, read_file, glob_files, search_files, read_output",
-			"  y/n:   write_file, edit_file, run_command",
+			"  auto:   list_dir, read_file, glob_files, search_files, read_output",
+			"  y/n:    write_file, edit_file (blocked in /mode plan)",
+			"  y/n/a:  run_command (a = session allow; blocked in /mode plan)",
 			"",
 			theme.Dim("Tips: type / for live suggestions (Tab/→ accept, ↑/↓ select), Ctrl+C cancels active turn."),
 		)
@@ -60,11 +61,41 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 		if exact {
 			tokLabel = fmt.Sprintf("%d tokens", ctxTokens)
 		}
-		body := fmt.Sprintf("model: %s\nworkdir: %s\nmax_steps: %d\nturns: %d\ntool_calls: %d\nhistory_messages: %d (%s)\nusage: prompt=%d output=%d cached=%d\npruned_outputs: %d\nundo_checkpoints: %d",
-			ag.ActiveModel(), ag.Workdir, ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), tokLabel,
+		body := fmt.Sprintf("model: %s\nmode: %s\nsandbox: %s\nworkdir: %s\nmax_steps: %d\nturns: %d\ntool_calls: %d\nhistory_messages: %d (%s)\nusage: prompt=%d output=%d cached=%d\npruned_outputs: %d\nundo_checkpoints: %d\nsession_allow_rules: %d",
+			ag.ActiveModel(), ag.Policy.ActiveMode(), ag.Sandbox.ActiveBackend(), ag.Workdir, ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), tokLabel,
 			ag.Usage.TotalPromptTokens, ag.Usage.TotalOutputTokens, ag.Usage.TotalCachedTokens,
-			ag.Usage.PrunedOutputs, ag.Checkpoints.Len())
+			ag.Usage.PrunedOutputs, ag.Checkpoints.Len(), ag.Policy.AllowedCommandCount())
 		fmt.Fprintln(out, ui.RenderOpenFrame("Status", body, theme.Cyan, theme))
+		return history, false
+
+	case "/mode":
+		if ag == nil {
+			return history, false
+		}
+		if len(fields) == 1 {
+			cur := ag.Policy.ActiveMode()
+			if cur == ModePlan {
+				fmt.Fprintln(out, "Current mode: plan (read-only)")
+			} else {
+				fmt.Fprintln(out, "Current mode: ask")
+			}
+			return history, false
+		}
+		if len(fields) > 2 {
+			fmt.Fprintln(out, theme.Red("Usage: /mode [ask|plan]"))
+			return history, false
+		}
+		mode, err := ParseMode(fields[1])
+		if err != nil {
+			fmt.Fprintln(out, theme.Red("Usage: /mode [ask|plan]"))
+			return history, false
+		}
+		ag.Policy.SetMode(mode)
+		if mode == ModePlan {
+			fmt.Fprintln(out, "Mode switched to: plan (read-only)")
+		} else {
+			fmt.Fprintln(out, "Mode switched to: ask")
+		}
 		return history, false
 
 	case "/model":
@@ -156,7 +187,7 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 	for {
 		if ag != nil {
 			tokens, exact := ag.CurrentContextTokens(history)
-			ui.RenderPrompt(out, theme, ag.ActiveModel(), ag.Workdir, ag.Turns, tokens, exact)
+			ui.RenderPrompt(out, theme, ag.ActiveModel(), ag.Workdir, string(ag.Policy.ActiveMode()), ag.Turns, tokens, exact)
 		} else {
 			fmt.Fprint(out, "\n"+theme.Bold(theme.Cyan("❯ ")))
 		}
