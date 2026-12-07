@@ -9,6 +9,7 @@ import (
 	"github.com/lazzerex/lazzerex-harness-agent/internal/config"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
@@ -31,13 +32,16 @@ func main() {
 	}
 
 	ag := &agent.Agent{
-		Generate: client.Generate,
-		GetModel: client.Model,
-		SetModel: client.SetModel,
-		Model:    cfg.Model,
-		Workdir:  cfg.Workdir,
-		MaxSteps: cfg.MaxSteps,
-		APIKey:   cfg.APIKey,
+		Generate:         client.Generate,
+		GetModel:         client.Model,
+		SetModel:         client.SetModel,
+		Model:            cfg.Model,
+		Workdir:          cfg.Workdir,
+		MaxSteps:         cfg.MaxSteps,
+		MaxContextTokens: cfg.MaxContextTokens,
+		APIKey:           cfg.APIKey,
+		Outputs:          tools.NewOutputStore(),
+		Checkpoints:      &agent.CheckpointStack{},
 	}
 
 	theme := ui.NewTheme(os.Stdout)
