@@ -14,6 +14,7 @@ func clearConfigEnv(t *testing.T) {
 	t.Setenv("AGENT_WORKDIR", "")
 	t.Setenv("AGENT_MAX_STEPS", "")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "")
+	t.Setenv("AGENT_SANDBOX", "")
 }
 
 func TestLoadMissingAPIKey(t *testing.T) {
@@ -50,6 +51,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MaxContextTokens != DefaultMaxContextTokens {
 		t.Fatalf("MaxContextTokens = %d, want %d", cfg.MaxContextTokens, DefaultMaxContextTokens)
 	}
+	if cfg.Sandbox != DefaultSandbox {
+		t.Fatalf("Sandbox = %q, want %q", cfg.Sandbox, DefaultSandbox)
+	}
 }
 
 func TestLoadCustomValues(t *testing.T) {
@@ -59,6 +63,7 @@ func TestLoadCustomValues(t *testing.T) {
 	t.Setenv("AGENT_WORKDIR", "./custom")
 	t.Setenv("AGENT_MAX_STEPS", "7")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "32000")
+	t.Setenv("AGENT_SANDBOX", "landlock")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
 	cfg, err := Load(missingFile)
@@ -76,6 +81,20 @@ func TestLoadCustomValues(t *testing.T) {
 	}
 	if cfg.MaxContextTokens != 32000 {
 		t.Fatalf("MaxContextTokens = %d, want 32000", cfg.MaxContextTokens)
+	}
+	if cfg.Sandbox != "landlock" {
+		t.Fatalf("Sandbox = %q, want landlock", cfg.Sandbox)
+	}
+}
+
+func TestLoadInvalidSandbox(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("AGENT_SANDBOX", "docker")
+	missingFile := filepath.Join(t.TempDir(), ".env")
+
+	if _, err := Load(missingFile); err == nil {
+		t.Fatal("expected error for invalid AGENT_SANDBOX, got nil")
 	}
 }
 
