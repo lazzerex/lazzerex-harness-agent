@@ -146,6 +146,48 @@ func TestAskApprovalDefaultsToNoAndReadsLongLines(t *testing.T) {
 	}
 }
 
+func TestAskCommandApprovalAndPlanBadge(t *testing.T) {
+	plain := Theme{Color: false}
+	cases := []struct {
+		input       string
+		allowAlways bool
+		want        ApprovalDecision
+		wantPrompt  string
+	}{
+		{"\n", true, ApprovalDenied, "Allow? [y/N/a] (a=session): "},
+		{"y\n", true, ApprovalOnce, "Allow? [y/N/a] (a=session): "},
+		{"a\n", true, ApprovalAlways, "Allow? [y/N/a] (a=session): "},
+		{"always\n", true, ApprovalAlways, "Allow? [y/N/a] (a=session): "},
+		{"a\n", false, ApprovalDenied, "Allow? [y/N]: "},
+		{"yes\n", false, ApprovalOnce, "Allow? [y/N]: "},
+	}
+
+	for _, tc := range cases {
+		var out bytes.Buffer
+		reader := bufio.NewReader(strings.NewReader(tc.input))
+		got, err := AskCommandApproval(reader, &out, plain, "proposal", tc.allowAlways)
+		if err != nil {
+			t.Fatalf("input %q allowAlways=%v: %v", tc.input, tc.allowAlways, err)
+		}
+		if got != tc.want {
+			t.Fatalf("input %q allowAlways=%v: got %v, want %v", tc.input, tc.allowAlways, got, tc.want)
+		}
+		if !strings.Contains(out.String(), tc.wantPrompt) {
+			t.Fatalf("missing prompt %q in %q", tc.wantPrompt, out.String())
+		}
+	}
+
+	var planOut, askOut bytes.Buffer
+	RenderPrompt(&planOut, plain, "m", "./w", "plan", 1, 10, true)
+	if !strings.Contains(planOut.String(), "[plan] ") {
+		t.Fatalf("expected [plan] badge in prompt: %q", planOut.String())
+	}
+	RenderPrompt(&askOut, plain, "m", "./w", "ask", 1, 10, true)
+	if strings.Contains(askOut.String(), "[plan]") {
+		t.Fatalf("unexpected [plan] badge in ask mode: %q", askOut.String())
+	}
+}
+
 func TestMatchSlashCommandsAndGhostSuffix(t *testing.T) {
 	all := MatchSlashCommands("/")
 	if len(all) != len(SlashCommands) {
