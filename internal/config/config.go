@@ -14,6 +14,7 @@ const (
 	DefaultWorkdir          = "./workspace"
 	DefaultMaxSteps         = 15
 	DefaultMaxContextTokens = 64000
+	DefaultSandbox          = "auto"
 	DefaultEnvFile          = ".env"
 	MaxEnvFileBytes         = 64 * 1024
 )
@@ -24,6 +25,7 @@ var allowedEnvKeys = map[string]bool{
 	"AGENT_WORKDIR":            true,
 	"AGENT_MAX_STEPS":          true,
 	"AGENT_MAX_CONTEXT_TOKENS": true,
+	"AGENT_SANDBOX":            true,
 }
 
 type Config struct {
@@ -32,6 +34,7 @@ type Config struct {
 	Workdir          string
 	MaxSteps         int
 	MaxContextTokens int
+	Sandbox          string
 }
 
 func LoadDotEnv(path string) (map[string]string, error) {
@@ -161,11 +164,23 @@ func Load(envFile string) (Config, error) {
 		maxContextTokens = parsed
 	}
 
+	sandboxMode := DefaultSandbox
+	if raw := lookupValue("AGENT_SANDBOX", dotEnv); raw != "" {
+		lower := strings.ToLower(raw)
+		switch lower {
+		case "auto", "bwrap", "landlock", "off":
+			sandboxMode = lower
+		default:
+			return Config{}, fmt.Errorf("AGENT_SANDBOX must be auto, bwrap, landlock, or off, got %q", raw)
+		}
+	}
+
 	return Config{
 		APIKey:           apiKey,
 		Model:            model,
 		Workdir:          workdir,
 		MaxSteps:         maxSteps,
 		MaxContextTokens: maxContextTokens,
+		Sandbox:          sandboxMode,
 	}, nil
 }
