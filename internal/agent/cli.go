@@ -27,6 +27,9 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 		if ag != nil {
 			ag.Turns = 0
 			ag.ToolCalls = 0
+			ag.Usage.Reset()
+			ag.Outputs.Clear()
+			ag.ResetWorkspaceContext()
 		}
 		fmt.Fprintln(out, theme.Dim("Conversation history cleared."))
 		return nil, false
@@ -39,7 +42,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 		lines = append(lines,
 			"",
 			theme.Bold("Tools:"),
-			"  auto:  list_dir, read_file, search_files",
+			"  auto:  list_dir, read_file, glob_files, search_files, read_output",
 			"  y/n:   write_file, edit_file, run_command",
 			"",
 			theme.Dim("Tips: type / for live suggestions (Tab/→ accept, ↑/↓ select), Ctrl+C cancels active turn."),
@@ -52,8 +55,15 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 			fmt.Fprintln(out, "No active session.")
 			return history, false
 		}
-		body := fmt.Sprintf("model: %s\nworkdir: %s\nmax_steps: %d\nturns: %d\ntool_calls: %d\nhistory_messages: %d (~%d tokens)",
-			ag.ActiveModel(), ag.Workdir, ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), EstimateHistoryTokens(history))
+		ctxTokens, exact := ag.CurrentContextTokens(history)
+		tokLabel := fmt.Sprintf("~%d tokens", ctxTokens)
+		if exact {
+			tokLabel = fmt.Sprintf("%d tokens", ctxTokens)
+		}
+		body := fmt.Sprintf("model: %s\nworkdir: %s\nmax_steps: %d\nturns: %d\ntool_calls: %d\nhistory_messages: %d (%s)\nusage: prompt=%d output=%d cached=%d\npruned_outputs: %d\nundo_checkpoints: %d",
+			ag.ActiveModel(), ag.Workdir, ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), tokLabel,
+			ag.Usage.TotalPromptTokens, ag.Usage.TotalOutputTokens, ag.Usage.TotalCachedTokens,
+			ag.Usage.PrunedOutputs, ag.Checkpoints.Len())
 		fmt.Fprintln(out, ui.RenderOpenFrame("Status", body, theme.Cyan, theme))
 		return history, false
 
@@ -83,6 +93,19 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 			return history, false
 		}
 		fmt.Fprintln(out, ui.RenderOpenFrame("Workspace: "+ag.Workdir, tree, theme.Cyan, theme))
+		return history, false
+
+	case "/undo":
+		if ag == nil || ag.Checkpoints == nil {
+			fmt.Fprintln(out, theme.Dim("Nothing to undo."))
+			return history, false
+		}
+		summary, err := ag.Checkpoints.Undo(ag.Workdir, theme)
+		if err != nil {
+			fmt.Fprintf(out, "%s %v\n", theme.Yellow("Note:"), err)
+			return history, false
+		}
+		fmt.Fprintln(out, summary)
 		return history, false
 
 	case "/compact":
@@ -120,13 +143,20 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 		ag.Reader = reader
 		ag.Out = out
 		ag.Theme = theme
+		if ag.Outputs == nil {
+			ag.Outputs = tools.NewOutputStore()
+		}
+		if ag.Checkpoints == nil {
+			ag.Checkpoints = &CheckpointStack{}
+		}
 	}
 	var history []*genai.Content
 	var promptHistory []string
 
 	for {
 		if ag != nil {
-			ui.RenderPrompt(out, theme, ag.ActiveModel(), ag.Workdir, ag.Turns, EstimateHistoryTokens(history))
+			tokens, exact := ag.CurrentContextTokens(history)
+			ui.RenderPrompt(out, theme, ag.ActiveModel(), ag.Workdir, ag.Turns, tokens, exact)
 		} else {
 			fmt.Fprint(out, "\n"+theme.Bold(theme.Cyan("❯ ")))
 		}
