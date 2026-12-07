@@ -48,7 +48,39 @@ func (a *Agent) shuntOutput(result string) string {
 	return a.Outputs.Shunt(result, inlineShuntLimit)
 }
 
+func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal string, propErr error) string {
+	if propErr != nil {
+		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
+		return "ERROR: " + propErr.Error()
+	}
+	risky := tools.CommandRiskWarning(command) != ""
+	if !risky && a.Policy.IsCommandAllowed(command) {
+		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Cyan("●"), label, a.Theme.Dim("· session allow"))
+	} else {
+		decision, err := ui.AskCommandApproval(a.Reader, a.Out, a.Theme, proposal, !risky)
+		if err != nil {
+			return "ERROR: read approval: " + err.Error()
+		}
+		if decision == ui.ApprovalDenied {
+			fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
+			return DeniedToolResult
+		}
+		if decision == ui.ApprovalAlways && !risky {
+			a.Policy.AllowCommand(command)
+		}
+	}
+	start := time.Now()
+	sp := ui.StartSpinner(a.Out, a.Theme, "Running command...")
+	res, err := tools.RunCommandWithSandbox(ctx, a.Workdir, command, a.Sandbox)
+	sp.Stop()
+	return a.logToolResult(a.Theme.Green("✔"), label, res, err, time.Since(start))
+}
+
 func (a *Agent) handleToolCall(ctx context.Context, call *genai.FunctionCall) string {
+	if !a.Policy.IsToolAllowed(call.Name) {
+		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
+		return fmt.Sprintf("ERROR: tool %q is disabled in plan mode (read-only)", call.Name)
+	}
 	switch call.Name {
 	case "list_dir":
 		path, ok := optionalStringArg(call.Args, "path")
@@ -183,13 +215,8 @@ func (a *Agent) handleToolCall(ctx context.Context, call *genai.FunctionCall) st
 			return "ERROR: missing or invalid command argument"
 		}
 		label := a.Theme.Bold("run_command")
-		proposal, propErr := tools.FormatCommandProposal(command, a.Theme)
-		out := a.runApprovalTool(label, proposal, propErr, func() (string, error) {
-			sp := ui.StartSpinner(a.Out, a.Theme, "Running command...")
-			res, err := tools.RunCommand(ctx, a.Workdir, command)
-			sp.Stop()
-			return res, err
-		})
+		proposal, propErr := tools.FormatCommandProposalWithSandbox(command, a.Sandbox.ActiveBackend(), a.Theme)
+		out := a.runCommandTool(ctx, label, command, proposal, propErr)
 		return a.shuntOutput(out)
 
 	default:
