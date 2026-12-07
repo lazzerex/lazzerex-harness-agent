@@ -2,6 +2,26 @@ package tools
 
 import "google.golang.org/genai"
 
+func IsMutatingTool(name string) bool {
+	switch name {
+	case "write_file", "edit_file", "run_command":
+		return true
+	default:
+		return false
+	}
+}
+
+func ReadOnlyDefinitions() []*genai.Tool {
+	all := Definitions()
+	filtered := make([]*genai.FunctionDeclaration, 0, len(all[0].FunctionDeclarations))
+	for _, decl := range all[0].FunctionDeclarations {
+		if !IsMutatingTool(decl.Name) {
+			filtered = append(filtered, decl)
+		}
+	}
+	return []*genai.Tool{{FunctionDeclarations: filtered}}
+}
+
 func Definitions() []*genai.Tool {
 	return []*genai.Tool{
 		{
