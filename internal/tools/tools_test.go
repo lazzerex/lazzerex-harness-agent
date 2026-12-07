@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
@@ -263,6 +264,9 @@ func TestRunCommandExitCodeTimeoutTruncationEnvScrubAndRiskWarning(t *testing.T)
 	t.Setenv("GITHUB_TOKEN", "GH_SECRET_TOKEN")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "AWS_SECRET_VAL")
 	t.Setenv("DB_PASSWORD", "DB_PASS_VAL")
+	t.Setenv("SSH_AUTH_SOCK", "/tmp/ssh-secret.sock")
+	t.Setenv("GPG_AGENT_INFO", "/tmp/gpg-secret")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
 	plain := ui.Theme{Color: false}
 
 	ansiProp, err := FormatCommandProposal("rm -rf /\r\x1b[2Kls -la", plain)
@@ -298,11 +302,11 @@ func TestRunCommandExitCodeTimeoutTruncationEnvScrubAndRiskWarning(t *testing.T)
 		t.Fatalf("unexpected non-zero output: %q", failOut)
 	}
 
-	envOut, err := RunCommand(context.Background(), root, "printf '%s|%s|%s|%s|%s' \"$GEMINI_API_KEY\" \"$GITHUB_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$DB_PASSWORD\" \"$PATH\"")
+	envOut, err := RunCommand(context.Background(), root, "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$GEMINI_API_KEY\" \"$GITHUB_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$DB_PASSWORD\" \"$SSH_AUTH_SOCK\" \"$GPG_AGENT_INFO\" \"$DBUS_SESSION_BUS_ADDRESS\" \"$PATH\"")
 	if err != nil {
 		t.Fatalf("RunCommand env check: %v", err)
 	}
-	for _, secret := range []string{"SECRET_KEY_VALUE", "GH_SECRET_TOKEN", "AWS_SECRET_VAL", "DB_PASS_VAL"} {
+	for _, secret := range []string{"SECRET_KEY_VALUE", "GH_SECRET_TOKEN", "AWS_SECRET_VAL", "DB_PASS_VAL", "ssh-secret.sock", "gpg-secret", "/run/user/1000/bus"} {
 		if strings.Contains(envOut, secret) {
 			t.Fatalf("secret %q leaked into run_command: %q", secret, envOut)
 		}
@@ -319,8 +323,28 @@ func TestRunCommandExitCodeTimeoutTruncationEnvScrubAndRiskWarning(t *testing.T)
 		t.Fatalf("expected truncated output for >10KB command output")
 	}
 
-	if _, err := runCommandWithTimeout(context.Background(), root, "sleep 5", 100*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, err := runCommandWithTimeout(context.Background(), root, "sleep 5", 100*time.Millisecond, sandbox.Executor{Backend: sandbox.BackendOff}); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+
+	bwrapProp, err := FormatCommandProposalWithSandbox("ls -la", sandbox.BackendBwrap, plain)
+	if err != nil || !strings.Contains(bwrapProp, "[sandbox: bwrap]") {
+		t.Fatalf("expected [sandbox: bwrap] in proposal, got (%q, %v)", bwrapProp, err)
+	}
+
+	if execCfg, err := sandbox.DetectExecutor(sandbox.ExecModeBwrap); err == nil {
+		outside := t.TempDir()
+		secret := filepath.Join(outside, "outside.env")
+		if err := os.WriteFile(secret, []byte("SECRET_OUTSIDE\n"), 0o600); err != nil {
+			t.Fatalf("write secret: %v", err)
+		}
+		sbxOut, err := RunCommandWithSandbox(context.Background(), root, fmt.Sprintf("cat %q", secret), execCfg)
+		if err != nil {
+			t.Fatalf("RunCommandWithSandbox: %v", err)
+		}
+		if strings.HasPrefix(sbxOut, "exit_code: 0\n") || strings.Contains(sbxOut, "SECRET_OUTSIDE") {
+			t.Fatalf("sandboxed command leaked outside secret: %q", sbxOut)
+		}
 	}
 }
 
