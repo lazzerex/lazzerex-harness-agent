@@ -189,3 +189,22 @@ func TestResponseContentSetsModelRole(t *testing.T) {
 		t.Fatalf("role = %q, want %q", content.Role, genai.RoleModel)
 	}
 }
+
+func TestExtractUsage(t *testing.T) {
+	if got := ExtractUsage(nil); got != (Usage{}) {
+		t.Fatalf("ExtractUsage(nil) = %+v, want zero", got)
+	}
+	resp := &genai.GenerateContentResponse{
+		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:        120,
+			CandidatesTokenCount:    45,
+			CachedContentTokenCount: 80,
+			TotalTokenCount:         165,
+		},
+	}
+	got := ExtractUsage(resp)
+	want := Usage{PromptTokens: 120, OutputTokens: 45, CachedTokens: 80, TotalTokens: 165}
+	if got != want {
+		t.Fatalf("ExtractUsage = %+v, want %+v", got, want)
+	}
+}
