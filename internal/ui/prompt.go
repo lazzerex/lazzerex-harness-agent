@@ -25,6 +25,7 @@ var SlashCommands = []SlashCommand{
 	{Name: "/status", Desc: "Show session stats, model, workdir, and context tokens"},
 	{Name: "/model", Args: " [name]", Desc: "Show or switch active Gemini model"},
 	{Name: "/compact", Desc: "Summarize conversation history to free context"},
+	{Name: "/undo", Desc: "Revert the last approved file write or edit"},
 	{Name: "/tree", Desc: "Show working directory tree"},
 	{Name: "/clear", Desc: "Clear conversation history"},
 	{Name: "/reset", Desc: "Clear conversation history"},
