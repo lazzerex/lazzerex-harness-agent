@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 	"google.golang.org/genai"
@@ -25,6 +26,7 @@ const (
 		"Always use relative paths within the working directory. " +
 		"Never invent or assume tool results. " +
 		"When an action is denied by the user or a tool returns an error, state that plainly."
+	planModePrompt   = "Plan mode is active (read-only). Do not attempt file writes, edits, or shell commands; inspect files and propose a clear plan instead."
 	compactPrompt    = "Summarize our conversation so far in concise bullet points. Preserve key file paths, code changes, decisions, denials, and pending tasks. Do not call tools."
 	DeniedToolResult = "The user denied this action."
 	inlineShuntLimit = 6 * 1024
@@ -49,6 +51,8 @@ type Agent struct {
 	Usage            SessionUsage
 	Outputs          *tools.OutputStore
 	Checkpoints      *CheckpointStack
+	Policy           Policy
+	Sandbox          sandbox.Executor
 	workspaceContext string
 	workspaceLoaded  bool
 }
@@ -95,9 +99,14 @@ func (a *Agent) generateConfig() *genai.GenerateContentConfig {
 	if ctxBlock := a.ensureWorkspaceContext(); ctxBlock != "" {
 		prompt += "\n\n" + ctxBlock
 	}
+	toolDefs := tools.Definitions()
+	if a.Policy.IsReadOnly() {
+		prompt += "\n\n" + planModePrompt
+		toolDefs = tools.ReadOnlyDefinitions()
+	}
 	return &genai.GenerateContentConfig{
 		SystemInstruction: genai.NewContentFromText(prompt, genai.RoleUser),
-		Tools:             tools.Definitions(),
+		Tools:             toolDefs,
 	}
 }
 
