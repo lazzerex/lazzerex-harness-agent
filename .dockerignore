@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
+PLAN.md
+SKILL
+agent-docs
+workspace
+lazzerex-harness
+lazzerex-harness-agent
+*.exe
+*.test
+*.out
