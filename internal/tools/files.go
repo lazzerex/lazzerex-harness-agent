@@ -20,6 +20,7 @@ import (
 const (
 	MaxListDirEntries    = 200
 	MaxReadFileBytes     = 100 * 1024
+	MaxReadFileLines     = 400
 	MaxWritePreviewLines = 40
 )
 
@@ -169,6 +170,70 @@ func ReadFile(root, path string) (string, error) {
 	return content, nil
 }
 
+func ReadFileRange(root, path string, startLine, endLine int) (string, error) {
+	if startLine < 0 || endLine < 0 {
+		return "", errors.New("start_line and end_line must be positive integers")
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		return "", fmt.Errorf("end_line (%d) must be >= start_line (%d)", endLine, startLine)
+	}
+
+	osRoot, rel, err := sandbox.OpenConfinement(root, path)
+	if err != nil {
+		return "", err
+	}
+	defer osRoot.Close()
+
+	content, byteTruncated, err := readFileInRoot(osRoot, rel, path)
+	if err != nil {
+		return "", err
+	}
+	return formatNumberedSlice(content, startLine, endLine, byteTruncated)
+}
+
+func formatNumberedSlice(content string, startLine, endLine int, byteTruncated bool) (string, error) {
+	if content == "" {
+		if startLine > 1 {
+			return "", fmt.Errorf("start_line %d exceeds file length (0 lines)", startLine)
+		}
+		return "(empty file)", nil
+	}
+
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	total := len(lines)
+
+	start := 1
+	if startLine > 0 {
+		start = startLine
+	}
+	if start > total {
+		return "", fmt.Errorf("start_line %d exceeds file length (%d lines)", start, total)
+	}
+
+	end := total
+	if endLine > 0 && endLine < end {
+		end = endLine
+	}
+
+	lineTruncated := false
+	if end-start+1 > MaxReadFileLines {
+		end = start + MaxReadFileLines - 1
+		lineTruncated = true
+	}
+
+	var b strings.Builder
+	for i := start; i <= end; i++ {
+		if i > start {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%d: %s", i, strings.TrimSuffix(lines[i-1], "\r"))
+	}
+	if lineTruncated || byteTruncated {
+		fmt.Fprintf(&b, "\n(truncated; showing lines %d-%d of %d)", start, end, total)
+	}
+	return b.String(), nil
+}
+
 func FormatWriteProposal(root, path, content string, theme ui.Theme) (string, FileSnapshot, error) {
 	osRoot, rel, err := sandbox.OpenConfinement(root, path)
 	if err != nil {
@@ -228,7 +293,7 @@ func countAndPreviewLines(content string, maxLines int) linePreview {
 	}
 }
 
-func atomicWriteInRoot(osRoot *os.Root, rel, content string) error {
+func atomicWriteInRoot(osRoot *os.Root, rel, content string, overridePerm os.FileMode) error {
 	dir := filepath.Dir(rel)
 	if dir != "." {
 		if err := osRoot.MkdirAll(dir, 0o755); err != nil {
@@ -237,7 +302,9 @@ func atomicWriteInRoot(osRoot *os.Root, rel, content string) error {
 	}
 
 	perm := os.FileMode(0o644)
-	if info, err := osRoot.Stat(rel); err == nil {
+	if overridePerm != 0 {
+		perm = overridePerm
+	} else if info, err := osRoot.Stat(rel); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("%q is a directory", rel)
 		}
@@ -286,7 +353,7 @@ func WriteFile(root, path, content string) (string, error) {
 	}
 	defer osRoot.Close()
 
-	if err := atomicWriteInRoot(osRoot, rel, content); err != nil {
+	if err := atomicWriteInRoot(osRoot, rel, content, 0); err != nil {
 		return "", fmt.Errorf("write file %q: %w", path, err)
 	}
 	return fmt.Sprintf("Wrote %d bytes to %s", len(content), path), nil
@@ -302,91 +369,8 @@ func WriteFileChecked(root, path, content string, expected FileSnapshot) (string
 	if err := verifySnapshot(osRoot, rel, expected); err != nil {
 		return "", fmt.Errorf("write file %q: %w", path, err)
 	}
-	if err := atomicWriteInRoot(osRoot, rel, content); err != nil {
+	if err := atomicWriteInRoot(osRoot, rel, content, 0); err != nil {
 		return "", fmt.Errorf("write file %q: %w", path, err)
 	}
 	return fmt.Sprintf("Wrote %d bytes to %s", len(content), path), nil
-}
-
-func prepareEdit(osRoot *os.Root, rel, path, oldText, newText string) (string, string, error) {
-	if oldText == "" {
-		return "", "", errors.New("old_text must not be empty")
-	}
-	if oldText == newText {
-		return "", "", errors.New("old_text and new_text are identical")
-	}
-	original, truncated, err := readFileInRoot(osRoot, rel, path)
-	if err != nil {
-		return "", "", err
-	}
-	if truncated {
-		return "", "", fmt.Errorf("%q exceeds %d byte edit limit", path, MaxReadFileBytes)
-	}
-	matches := strings.Count(original, oldText)
-	if matches == 0 {
-		return "", "", fmt.Errorf("old_text not found in %q", path)
-	}
-	if matches > 1 {
-		return "", "", fmt.Errorf("old_text matched %d times in %q; provide more surrounding context", matches, path)
-	}
-	updated := strings.Replace(original, oldText, newText, 1)
-	return original, updated, nil
-}
-
-func FormatEditProposal(root, path, oldText, newText string, theme ui.Theme) (string, FileSnapshot, error) {
-	osRoot, rel, err := sandbox.OpenConfinement(root, path)
-	if err != nil {
-		return "", FileSnapshot{}, err
-	}
-	defer osRoot.Close()
-
-	snap, err := snapshotInRoot(osRoot, rel)
-	if err != nil {
-		return "", FileSnapshot{}, fmt.Errorf("inspect %q: %w", path, err)
-	}
-	original, updated, err := prepareEdit(osRoot, rel, path, oldText, newText)
-	if err != nil {
-		return "", FileSnapshot{}, err
-	}
-
-	title := fmt.Sprintf("Proposal: edit_file %q", ui.SanitizeInline(path))
-	diff := ui.FormatUnifiedDiff(original, updated, theme)
-	return ui.RenderOpenFrame(title, diff, theme.Yellow, theme), snap, nil
-}
-
-func EditFile(root, path, oldText, newText string) (string, error) {
-	osRoot, rel, err := sandbox.OpenConfinement(root, path)
-	if err != nil {
-		return "", err
-	}
-	defer osRoot.Close()
-
-	original, updated, err := prepareEdit(osRoot, rel, path, oldText, newText)
-	if err != nil {
-		return "", err
-	}
-	if err := atomicWriteInRoot(osRoot, rel, updated); err != nil {
-		return "", fmt.Errorf("edit file %q: %w", path, err)
-	}
-	return fmt.Sprintf("Edited %s (old: %d bytes, new: %d bytes)", path, len(original), len(updated)), nil
-}
-
-func EditFileChecked(root, path, oldText, newText string, expected FileSnapshot) (string, error) {
-	osRoot, rel, err := sandbox.OpenConfinement(root, path)
-	if err != nil {
-		return "", err
-	}
-	defer osRoot.Close()
-
-	if err := verifySnapshot(osRoot, rel, expected); err != nil {
-		return "", fmt.Errorf("edit file %q: %w", path, err)
-	}
-	original, updated, err := prepareEdit(osRoot, rel, path, oldText, newText)
-	if err != nil {
-		return "", err
-	}
-	if err := atomicWriteInRoot(osRoot, rel, updated); err != nil {
-		return "", fmt.Errorf("edit file %q: %w", path, err)
-	}
-	return fmt.Sprintf("Edited %s (old: %d bytes, new: %d bytes)", path, len(original), len(updated)), nil
 }
