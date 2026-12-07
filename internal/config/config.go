@@ -10,25 +10,28 @@ import (
 )
 
 const (
-	DefaultModel    = "gemini-3.5-flash-lite"
-	DefaultWorkdir  = "./workspace"
-	DefaultMaxSteps = 15
-	DefaultEnvFile  = ".env"
-	MaxEnvFileBytes = 64 * 1024
+	DefaultModel            = "gemini-3.5-flash-lite"
+	DefaultWorkdir          = "./workspace"
+	DefaultMaxSteps         = 15
+	DefaultMaxContextTokens = 64000
+	DefaultEnvFile          = ".env"
+	MaxEnvFileBytes         = 64 * 1024
 )
 
 var allowedEnvKeys = map[string]bool{
-	"GEMINI_API_KEY":  true,
-	"GEMINI_MODEL":    true,
-	"AGENT_WORKDIR":   true,
-	"AGENT_MAX_STEPS": true,
+	"GEMINI_API_KEY":           true,
+	"GEMINI_MODEL":             true,
+	"AGENT_WORKDIR":            true,
+	"AGENT_MAX_STEPS":          true,
+	"AGENT_MAX_CONTEXT_TOKENS": true,
 }
 
 type Config struct {
-	APIKey   string
-	Model    string
-	Workdir  string
-	MaxSteps int
+	APIKey           string
+	Model            string
+	Workdir          string
+	MaxSteps         int
+	MaxContextTokens int
 }
 
 func LoadDotEnv(path string) (map[string]string, error) {
@@ -149,10 +152,20 @@ func Load(envFile string) (Config, error) {
 		maxSteps = parsed
 	}
 
+	maxContextTokens := DefaultMaxContextTokens
+	if raw := lookupValue("AGENT_MAX_CONTEXT_TOKENS", dotEnv); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			return Config{}, fmt.Errorf("AGENT_MAX_CONTEXT_TOKENS must be a positive integer, got %q", raw)
+		}
+		maxContextTokens = parsed
+	}
+
 	return Config{
-		APIKey:   apiKey,
-		Model:    model,
-		Workdir:  workdir,
-		MaxSteps: maxSteps,
+		APIKey:           apiKey,
+		Model:            model,
+		Workdir:          workdir,
+		MaxSteps:         maxSteps,
+		MaxContextTokens: maxContextTokens,
 	}, nil
 }
