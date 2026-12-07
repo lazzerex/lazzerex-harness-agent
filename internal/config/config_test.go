@@ -13,6 +13,7 @@ func clearConfigEnv(t *testing.T) {
 	t.Setenv("GEMINI_MODEL", "")
 	t.Setenv("AGENT_WORKDIR", "")
 	t.Setenv("AGENT_MAX_STEPS", "")
+	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "")
 }
 
 func TestLoadMissingAPIKey(t *testing.T) {
@@ -46,6 +47,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MaxSteps != DefaultMaxSteps {
 		t.Fatalf("MaxSteps = %d, want %d", cfg.MaxSteps, DefaultMaxSteps)
 	}
+	if cfg.MaxContextTokens != DefaultMaxContextTokens {
+		t.Fatalf("MaxContextTokens = %d, want %d", cfg.MaxContextTokens, DefaultMaxContextTokens)
+	}
 }
 
 func TestLoadCustomValues(t *testing.T) {
@@ -54,6 +58,7 @@ func TestLoadCustomValues(t *testing.T) {
 	t.Setenv("GEMINI_MODEL", "gemini-3.8-flash")
 	t.Setenv("AGENT_WORKDIR", "./custom")
 	t.Setenv("AGENT_MAX_STEPS", "7")
+	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "32000")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
 	cfg, err := Load(missingFile)
@@ -68,6 +73,9 @@ func TestLoadCustomValues(t *testing.T) {
 	}
 	if cfg.MaxSteps != 7 {
 		t.Fatalf("MaxSteps = %d, want 7", cfg.MaxSteps)
+	}
+	if cfg.MaxContextTokens != 32000 {
+		t.Fatalf("MaxContextTokens = %d, want 32000", cfg.MaxContextTokens)
 	}
 }
 
