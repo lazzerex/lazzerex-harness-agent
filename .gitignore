@@ -1,0 +1,9 @@
+workspace/
+.env
+.env.*
+!.env.example
+lazzerex-harness
+lazzerex-harness-agent
+*.exe
+*.test
+*.out
