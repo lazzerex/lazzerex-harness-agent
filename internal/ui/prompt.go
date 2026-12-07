@@ -23,6 +23,7 @@ type SlashCommand struct {
 var SlashCommands = []SlashCommand{
 	{Name: "/help", Desc: "Show commands and tools"},
 	{Name: "/status", Desc: "Show session stats, model, workdir, and context tokens"},
+	{Name: "/mode", Args: " [ask|plan]", Desc: "Show or switch permission mode (ask or plan)"},
 	{Name: "/model", Args: " [name]", Desc: "Show or switch active Gemini model"},
 	{Name: "/compact", Desc: "Summarize conversation history to free context"},
 	{Name: "/undo", Desc: "Revert the last approved file write or edit"},
