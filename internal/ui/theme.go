@@ -128,12 +128,16 @@ func RenderBanner(out io.Writer, theme Theme, model, workdir string, maxSteps in
 	fmt.Fprintln(out, RenderBox("lazzerex-harness", rows, theme.Cyan, theme))
 }
 
-func RenderPrompt(out io.Writer, theme Theme, model, workdir string, turns, tokens int) {
+func RenderPrompt(out io.Writer, theme Theme, model, workdir string, turns, tokens int, exactTokens bool) {
 	turnWord := "turns"
 	if turns == 1 {
 		turnWord = "turn"
 	}
-	status := fmt.Sprintf("%s · %s · %d %s · ~%d tok", workdir, model, turns, turnWord, tokens)
+	tokDisplay := fmt.Sprintf("~%d tok", tokens)
+	if exactTokens {
+		tokDisplay = fmt.Sprintf("%d tok", tokens)
+	}
+	status := fmt.Sprintf("%s · %s · %d %s · %s", workdir, model, turns, turnWord, tokDisplay)
 	fmt.Fprintf(out, "\n%s\n%s", theme.Dim(status), theme.Bold(theme.Cyan("❯ ")))
 }
 
