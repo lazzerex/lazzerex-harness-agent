@@ -118,17 +118,21 @@ func RenderOpenFrame(title string, body string, border func(string) string, them
 	return b.String()
 }
 
-func RenderBanner(out io.Writer, theme Theme, model, workdir string, maxSteps int) {
+func RenderBanner(out io.Writer, theme Theme, model, workdir, sandboxBackend string, maxSteps int) {
+	sandboxLabel := theme.Green(sandboxBackend)
+	if sandboxBackend == "off" {
+		sandboxLabel = theme.Yellow(sandboxBackend)
+	}
 	rows := []string{
 		fmt.Sprintf("%s  %s", theme.Dim("model   "), theme.Bold(model)),
 		fmt.Sprintf("%s  %s", theme.Dim("workdir "), workdir),
-		fmt.Sprintf("%s  %d  %s  %s", theme.Dim("steps   "), maxSteps, theme.Dim("·  approval:"), theme.Yellow("y/n for writes & commands")),
-		theme.Dim("commands: /help  /status  /model  /compact  /tree  /clear  /exit"),
+		fmt.Sprintf("%s  %d  %s %s  %s %s", theme.Dim("steps   "), maxSteps, theme.Dim("·  sandbox:"), sandboxLabel, theme.Dim("·  mode:"), theme.Cyan("ask")),
+		theme.Dim("commands: /help  /status  /mode  /model  /compact  /undo  /tree  /exit"),
 	}
 	fmt.Fprintln(out, RenderBox("lazzerex-harness", rows, theme.Cyan, theme))
 }
 
-func RenderPrompt(out io.Writer, theme Theme, model, workdir string, turns, tokens int, exactTokens bool) {
+func RenderPrompt(out io.Writer, theme Theme, model, workdir, mode string, turns, tokens int, exactTokens bool) {
 	turnWord := "turns"
 	if turns == 1 {
 		turnWord = "turn"
@@ -138,7 +142,11 @@ func RenderPrompt(out io.Writer, theme Theme, model, workdir string, turns, toke
 		tokDisplay = fmt.Sprintf("%d tok", tokens)
 	}
 	status := fmt.Sprintf("%s · %s · %d %s · %s", workdir, model, turns, turnWord, tokDisplay)
-	fmt.Fprintf(out, "\n%s\n%s", theme.Dim(status), theme.Bold(theme.Cyan("❯ ")))
+	prefix := ""
+	if mode == "plan" {
+		prefix = theme.Bold(theme.Cyan("[plan]")) + " "
+	}
+	fmt.Fprintf(out, "\n%s%s\n%s", prefix, theme.Dim(status), theme.Bold(theme.Cyan("❯ ")))
 }
 
 func FormatDurationShort(d time.Duration) string {
