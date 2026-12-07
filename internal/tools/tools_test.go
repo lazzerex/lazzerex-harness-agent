@@ -319,9 +319,114 @@ func TestRunCommandExitCodeTimeoutTruncationEnvScrubAndRiskWarning(t *testing.T)
 		t.Fatalf("expected truncated output for >10KB command output")
 	}
 
-	_, err = runCommandWithTimeout(context.Background(), root, "sleep 5", 100*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, err := runCommandWithTimeout(context.Background(), root, "sleep 5", 100*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
+func TestReadFileRangeSlicesAndBounds(t *testing.T) {
+	root := t.TempDir()
+	var content strings.Builder
+	for i := 1; i <= 420; i++ {
+		fmt.Fprintf(&content, "row-%d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(root, "long.txt"), []byte(content.String()), 0o644); err != nil {
+		t.Fatalf("write long.txt: %v", err)
+	}
+
+	slice, err := ReadFileRange(root, "long.txt", 10, 12)
+	if err != nil {
+		t.Fatalf("ReadFileRange 10-12: %v", err)
+	}
+	want := "10: row-10\n11: row-11\n12: row-12"
+	if slice != want {
+		t.Fatalf("slice = %q, want %q", slice, want)
+	}
+
+	capped, err := ReadFileRange(root, "long.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange capped: %v", err)
+	}
+	if !strings.Contains(capped, "(truncated; showing lines 1-400 of 420)") {
+		t.Fatalf("expected 400-line cap note, got tail: %q", capped[len(capped)-80:])
+	}
+
+	if _, err := ReadFileRange(root, "long.txt", 20, 10); err == nil {
+		t.Fatal("expected error when end_line < start_line")
+	}
+	if _, err := ReadFileRange(root, "long.txt", 500, 510); err == nil {
+		t.Fatal("expected error when start_line exceeds file length")
+	}
+	if _, err := ReadFileRange(root, "long.txt", -1, 5); err == nil {
+		t.Fatal("expected error for negative start_line")
+	}
+}
+
+func TestGlobFilesMatchesAndSkipsForbiddenAndSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "src", "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "sub", "app.py"), []byte("pass\n"), 0o644); err != nil {
+		t.Fatalf("write app.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("K=V\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.py"), []byte("pass\n"), 0o644); err != nil {
+		t.Fatalf("write ext.py: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "ext.py"), filepath.Join(root, "link.py")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	gotPy, err := GlobFiles(root, "src/**/*.py", ".")
+	if err != nil || gotPy != "src/sub/app.py" {
+		t.Fatalf("GlobFiles src/**/*.py = (%q, %v)", gotPy, err)
+	}
+
+	gotAllPy, err := GlobFiles(root, "*.py", ".")
+	if err != nil || gotAllPy != "src/sub/app.py" {
+		t.Fatalf("GlobFiles *.py = (%q, %v)", gotAllPy, err)
+	}
+	if strings.Contains(gotAllPy, "link.py") {
+		t.Fatalf("GlobFiles must skip symlinks: %q", gotAllPy)
+	}
+
+	gotEnv, err := GlobFiles(root, ".env*", ".")
+	if err != nil || gotEnv != "(no matching files)" {
+		t.Fatalf("GlobFiles .env* = (%q, %v)", gotEnv, err)
+	}
+}
+
+func TestOutputStoreShuntAndReadSlice(t *testing.T) {
+	store := NewOutputStore()
+	if got := store.Shunt("short", 100); got != "short" {
+		t.Fatalf("short text should not be shunted: %q", got)
+	}
+
+	var big strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&big, "line-%02d-payload\n", i)
+	}
+	shunted := store.Shunt(big.String(), 120)
+	if !strings.Contains(shunted, "out-1") || !strings.Contains(shunted, "line-01") || !strings.Contains(shunted, "line-50") {
+		t.Fatalf("expected head, tail, and out-1 id in shunted output: %q", shunted)
+	}
+
+	slice, err := store.ReadSlice("out-1", 25, 26)
+	if err != nil {
+		t.Fatalf("ReadSlice: %v", err)
+	}
+	if slice != "25: line-25-payload\n26: line-26-payload" {
+		t.Fatalf("ReadSlice = %q", slice)
+	}
+	if _, err := store.ReadSlice("out-999", 1, 5); err == nil {
+		t.Fatal("expected error for missing output id")
 	}
 }
 
