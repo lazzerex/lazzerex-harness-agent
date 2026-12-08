@@ -7,10 +7,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 )
 
 const (
-	DefaultModel            = "gemini-3.5-flash-lite"
 	DefaultWorkdir          = "./workspace"
 	DefaultMaxSteps         = 15
 	DefaultMaxContextTokens = 64000
@@ -21,7 +22,7 @@ const (
 
 var allowedEnvKeys = map[string]bool{
 	"GEMINI_API_KEY":           true,
-	"GEMINI_MODEL":             true,
+	"GEMINI_MODELS":            true,
 	"AGENT_WORKDIR":            true,
 	"AGENT_MAX_STEPS":          true,
 	"AGENT_MAX_CONTEXT_TOKENS": true,
@@ -31,6 +32,7 @@ var allowedEnvKeys = map[string]bool{
 type Config struct {
 	APIKey           string
 	Model            string
+	Models           []string
 	Workdir          string
 	MaxSteps         int
 	MaxContextTokens int
@@ -136,10 +138,15 @@ func Load(envFile string) (Config, error) {
 		return Config{}, errors.New("GEMINI_API_KEY is not set; set it in your environment or .env")
 	}
 
-	model := lookupValue("GEMINI_MODEL", dotEnv)
-	if model == "" {
-		model = DefaultModel
+	rawModels := lookupValue("GEMINI_MODELS", dotEnv)
+	if rawModels == "" {
+		return Config{}, errors.New("GEMINI_MODELS is not set; set a comma-separated list of Gemini models in your environment or .env")
 	}
+	models, err := llm.ParseModelList(rawModels)
+	if err != nil {
+		return Config{}, fmt.Errorf("GEMINI_MODELS: %w", err)
+	}
+	model := models[0]
 
 	workdir := lookupValue("AGENT_WORKDIR", dotEnv)
 	if workdir == "" {
@@ -178,6 +185,7 @@ func Load(envFile string) (Config, error) {
 	return Config{
 		APIKey:           apiKey,
 		Model:            model,
+		Models:           models,
 		Workdir:          workdir,
 		MaxSteps:         maxSteps,
 		MaxContextTokens: maxContextTokens,
