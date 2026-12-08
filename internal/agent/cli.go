@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
+	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 	"google.golang.org/genai"
@@ -15,7 +17,7 @@ import (
 
 const historyWarnThreshold = 40
 
-func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content, input string, out io.Writer, theme ui.Theme) ([]*genai.Content, bool) {
+func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content, input string, in io.Reader, out io.Writer, theme ui.Theme, interactive bool) ([]*genai.Content, bool) {
 	fields := strings.Fields(input)
 	cmd := fields[0]
 
@@ -99,19 +101,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 		return history, false
 
 	case "/model":
-		if ag == nil {
-			return history, false
-		}
-		if len(fields) == 1 {
-			fmt.Fprintf(out, "Current model: %s\n", ag.ActiveModel())
-			return history, false
-		}
-		if len(fields) > 2 {
-			fmt.Fprintln(out, theme.Red("Usage: /model <model-name>"))
-			return history, false
-		}
-		ag.UpdateModel(fields[1])
-		fmt.Fprintf(out, "Model switched to: %s\n", ag.ActiveModel())
+		handleModelCommand(ag, fields, in, out, theme, interactive)
 		return history, false
 
 	case "/tree":
@@ -167,9 +157,71 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content
 	}
 }
 
+func handleModelCommand(ag *Agent, fields []string, in io.Reader, out io.Writer, theme ui.Theme, interactive bool) {
+	if ag == nil {
+		return
+	}
+	models := ag.AvailableModels()
+	if len(fields) == 1 {
+		if interactive && len(models) > 0 {
+			chosen, changed, err := ui.SelectModelInteractive(in, out, theme, models, ag.ActiveModel())
+			if err != nil {
+				fmt.Fprintf(out, "%s %v\n", theme.Red("Error:"), err)
+				return
+			}
+			if changed {
+				ag.UpdateModel(chosen)
+				fmt.Fprintf(out, "Model switched to: %s\n", ag.ActiveModel())
+			} else {
+				fmt.Fprintf(out, "%s\n", theme.Dim("Model unchanged: "+ag.ActiveModel()))
+			}
+			return
+		}
+		fmt.Fprintf(out, "Current model: %s\n", ag.ActiveModel())
+		fmt.Fprintln(out, ui.FormatModelList(models, ag.ActiveModel(), theme))
+		fmt.Fprintln(out, theme.Dim("Use /model <number|name|next> to switch."))
+		return
+	}
+	if len(fields) > 2 {
+		fmt.Fprintf(out, "%s\n", theme.Red(fmt.Sprintf("Usage: /model [1-%d|name|next]", len(models))))
+		return
+	}
+	applyModelArg(ag, models, fields[1], out, theme)
+}
+
+func applyModelArg(ag *Agent, models []string, arg string, out io.Writer, theme ui.Theme) {
+	lowerArg := strings.ToLower(strings.TrimSpace(arg))
+	if lowerArg == "next" || lowerArg == "rotate" {
+		next, ok := llm.NextModel(ag.ActiveModel(), models)
+		if !ok {
+			fmt.Fprintln(out, theme.Dim("Only one model in rotation pool."))
+			return
+		}
+		ag.UpdateModel(next)
+		fmt.Fprintf(out, "Model switched to: %s\n", ag.ActiveModel())
+		return
+	}
+	if idx, err := strconv.Atoi(arg); err == nil {
+		if idx < 1 || idx > len(models) {
+			fmt.Fprintf(out, "%s\n", theme.Red(fmt.Sprintf("Usage: /model [1-%d|name|next]", len(models))))
+			return
+		}
+		ag.UpdateModel(models[idx-1])
+		fmt.Fprintf(out, "Model switched to: %s\n", ag.ActiveModel())
+		return
+	}
+	if err := llm.ValidateModelName(arg); err != nil {
+		fmt.Fprintf(out, "%s %s\n", theme.Red("Error:"), ui.SanitizeInline(err.Error()))
+		return
+	}
+	ag.UpdateModel(arg)
+	fmt.Fprintf(out, "Model switched to: %s\n", ag.ActiveModel())
+}
+
 func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReader(in)
 	theme := ui.NewTheme(out)
+	interactive := ui.IsInteractiveTerminal(in, out)
 	if ag != nil {
 		ag.Reader = reader
 		ag.Out = out
@@ -206,7 +258,7 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 		promptHistory = append(promptHistory, input)
 		if strings.HasPrefix(input, "/") {
 			var shouldExit bool
-			history, shouldExit = handleSlashCommand(ctx, ag, history, input, out, theme)
+			history, shouldExit = handleSlashCommand(ctx, ag, history, input, in, out, theme, interactive)
 			if shouldExit {
 				break
 			}
