@@ -78,12 +78,17 @@ func NewComposerModel(theme Theme, meta PromptMeta, width int, promptHistory []s
 	styles.Focused.Text = lipgloss.NewStyle()
 	styles.Focused.CursorLine = lipgloss.NewStyle()
 	styles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	styles.Focused.Placeholder = lipgloss.NewStyle().Faint(true)
-	styles.Focused.Prompt = lipgloss.NewStyle().Bold(true)
+	styles.Focused.Placeholder = lipgloss.NewStyle()
+	styles.Focused.Prompt = lipgloss.NewStyle()
 	if theme.Color {
-		styles.Focused.Prompt = styles.Focused.Prompt.Foreground(lipgloss.Color("6"))
+		styles.Focused.Placeholder = lipgloss.NewStyle().Faint(true)
+		styles.Focused.Prompt = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
 	}
 	styles.Blurred = styles.Focused
+	if theme.Color {
+		styles.Blurred.Prompt = lipgloss.NewStyle().Faint(true)
+		styles.Blurred.Text = lipgloss.NewStyle().Faint(true)
+	}
 	ta.SetStyles(styles)
 	ta.SetWidth(w)
 	ta.Focus()
@@ -124,6 +129,56 @@ func (m ComposerModel) Cancelled() bool {
 
 func (m ComposerModel) LineInfo() textarea.LineInfo {
 	return m.ta.LineInfo()
+}
+
+func (m *ComposerModel) Focus() {
+	m.ta.Focus()
+}
+
+func (m *ComposerModel) Blur() {
+	m.ta.Blur()
+}
+
+func (m *ComposerModel) SetPlaceholder(placeholder string) {
+	m.ta.Placeholder = placeholder
+}
+
+func (m *ComposerModel) SetMeta(meta PromptMeta) {
+	m.meta = meta
+}
+
+func (m *ComposerModel) SetWidth(w int) {
+	m.width = ClampComposerWidth(w)
+	m.ta.SetWidth(m.width)
+}
+
+func (m *ComposerModel) ResetInput() {
+	m.ta.Reset()
+	m.selectedIdx = 0
+	m.histIdx = len(m.promptHistory)
+	m.savedDraft = ""
+}
+
+func (m *ComposerModel) AddHistory(entry string) {
+	if strings.TrimSpace(entry) == "" {
+		return
+	}
+	m.promptHistory = append(m.promptHistory, entry)
+	m.histIdx = len(m.promptHistory)
+	m.savedDraft = ""
+}
+
+func (m *ComposerModel) ResolveSubmit() (string, bool) {
+	val := m.ta.Value()
+	if strings.TrimSpace(val) == "" {
+		return "", false
+	}
+	if !strings.Contains(val, "\n") && strings.HasPrefix(val, "/") && !isExactSlashCommand(val) && !strings.Contains(val, " ") {
+		if m.acceptSlashSelection(false) {
+			val = m.ta.Value()
+		}
+	}
+	return val, true
 }
 
 func (m ComposerModel) slashMatches() []SlashCommand {
@@ -261,11 +316,7 @@ func (m ComposerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m ComposerModel) View() tea.View {
-	if m.quitting {
-		return tea.NewView("")
-	}
-
+func (m ComposerModel) RenderBox(showSlashMenu bool, statusHint string) (string, *tea.Cursor) {
 	rule := m.theme.Dim(strings.Repeat("─", m.width))
 	var b strings.Builder
 	b.WriteString(rule)
@@ -274,18 +325,35 @@ func (m ComposerModel) View() tea.View {
 	b.WriteByte('\n')
 	b.WriteString(rule)
 
-	if matches := m.slashMatches(); len(matches) > 0 {
-		b.WriteString(m.renderSlashMenu(matches))
+	if showSlashMenu {
+		if matches := m.slashMatches(); len(matches) > 0 {
+			b.WriteString(m.renderSlashMenu(matches))
+		} else {
+			b.WriteByte('\n')
+			b.WriteString(FormatStatusBarWithHint(m.theme, m.meta, m.width, statusHint))
+		}
 	} else {
 		b.WriteByte('\n')
-		b.WriteString(FormatStatusBar(m.theme, m.meta, m.width))
+		b.WriteString(FormatStatusBarWithHint(m.theme, m.meta, m.width, statusHint))
 	}
 
-	v := tea.NewView(b.String())
-	if cur := m.ta.Cursor(); cur != nil {
-		cur.Position.Y++
-		v.Cursor = cur
+	var cur *tea.Cursor
+	if m.ta.Focused() {
+		if c := m.ta.Cursor(); c != nil {
+			c.Position.Y++
+			cur = c
+		}
 	}
+	return b.String(), cur
+}
+
+func (m ComposerModel) View() tea.View {
+	if m.quitting {
+		return tea.NewView("")
+	}
+	content, cur := m.RenderBox(true, "Enter send · Ctrl+J newline · /help")
+	v := tea.NewView(content)
+	v.Cursor = cur
 	return v
 }
 
@@ -320,18 +388,28 @@ func (m ComposerModel) renderSlashMenu(matches []SlashCommand) string {
 	return b.String()
 }
 
-func printSubmittedPrompt(out io.Writer, theme Theme, text string) {
+func FormatSubmittedPrompt(theme Theme, text string, width int) string {
 	clean := strings.TrimSpace(SanitizeTerminal(strings.ReplaceAll(text, "\r\n", "\n")))
 	if clean == "" {
-		return
+		return ""
 	}
-	wrapWidth := max(20, TerminalWidth(out)-2)
+	wrapWidth := max(20, ClampComposerWidth(width)-2)
 	wrapped := WrapText(clean, wrapWidth)
 	lines := strings.Split(wrapped, "\n")
-	fmt.Fprintf(out, "\n%s %s\n", theme.Bold(theme.Cyan("❯")), theme.Bold(lines[0]))
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%s %s", theme.Bold(theme.Cyan("❯")), theme.Bold(lines[0]))
 	for _, line := range lines[1:] {
-		fmt.Fprintf(out, "  %s\n", theme.Bold(line))
+		fmt.Fprintf(&b, "\n  %s", theme.Bold(line))
 	}
+	return b.String()
+}
+
+func printSubmittedPrompt(out io.Writer, theme Theme, text string) {
+	formatted := FormatSubmittedPrompt(theme, text, TerminalWidth(out))
+	if formatted == "" {
+		return
+	}
+	fmt.Fprintln(out, formatted)
 }
 
 func readComposerLine(in io.Reader, out io.Writer, theme Theme, meta PromptMeta, promptHistory []string) (string, bool, error) {
