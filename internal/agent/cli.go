@@ -12,12 +12,11 @@ import (
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
-	"google.golang.org/genai"
 )
 
 const historyWarnThreshold = 40
 
-func handleSlashCommand(ctx context.Context, ag *Agent, history []*genai.Content, input string, in io.Reader, out io.Writer, theme ui.Theme, interactive bool) ([]*genai.Content, bool) {
+func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, input string, in io.Reader, out io.Writer, theme ui.Theme, interactive bool) ([]llm.Message, bool) {
 	fields := strings.Fields(input)
 	cmd := fields[0]
 
@@ -233,7 +232,7 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 			ag.Checkpoints = &CheckpointStack{}
 		}
 	}
-	var history []*genai.Content
+	var history []llm.Message
 	var promptHistory []string
 
 	for {
