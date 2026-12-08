@@ -51,9 +51,29 @@ type Agent struct {
 	Policy           Policy
 	Sandbox          sandbox.Executor
 	Trace            *trace.Recorder
+	Events           EventSink
 	traceWarned      bool
 	workspaceContext string
 	workspaceLoaded  bool
+}
+
+func (a *Agent) getSink() EventSink {
+	if a.Events != nil {
+		return a.Events
+	}
+	return newPlainSink(a.Reader, a.Out, a.Theme)
+}
+
+func (a *Agent) ensureSink() (EventSink, func()) {
+	if a.Events != nil {
+		return a.Events, func() {}
+	}
+	s := newPlainSink(a.Reader, a.Out, a.Theme)
+	a.Events = s
+	return s, func() {
+		s.stopSpinner()
+		a.Events = nil
+	}
 }
 
 func (a *Agent) recordTrace(ev trace.Event) {
@@ -62,10 +82,7 @@ func (a *Agent) recordTrace(ev trace.Event) {
 	}
 	if err := a.Trace.Record(ev); err != nil && !a.traceWarned {
 		a.traceWarned = true
-		if a.Out != nil {
-			safe := ui.SanitizeInline(llm.RedactSecret(err, a.APIKey).Error())
-			fmt.Fprintf(a.Out, "%s trace write failed: %s\n", a.Theme.Yellow("Warning:"), safe)
-		}
+		a.getSink().OnNotice(NoticeWarn, "trace write failed: "+llm.RedactSecret(err, a.APIKey).Error())
 	}
 }
 
@@ -113,9 +130,7 @@ func (a *Agent) notifyModelRotation(prevModel string) {
 		return
 	}
 	a.Model = curModel
-	if a.Out != nil {
-		fmt.Fprintf(a.Out, "  %s\n", a.Theme.Yellow(fmt.Sprintf("Model rotated: %s -> %s", prevModel, curModel)))
-	}
+	a.getSink().OnNotice(NoticeWarn, fmt.Sprintf("Model rotated: %s -> %s", prevModel, curModel))
 }
 
 func (a *Agent) CurrentContextTokens(history []llm.Message) (int, bool) {
@@ -169,13 +184,14 @@ func (a *Agent) pruneWorkHistory(workHistory []llm.Message) []llm.Message {
 	prunedHistory, prunedCount := PruneHistory(workHistory, a.MaxContextTokens, curTokens)
 	if prunedCount > 0 {
 		a.Usage.PrunedOutputs += prunedCount
-		fmt.Fprintf(a.Out, "%s\n", a.Theme.Dim(fmt.Sprintf("pruned %d stale tool outputs to fit context budget", prunedCount)))
+		a.getSink().OnNotice(NoticeDim, fmt.Sprintf("pruned %d stale tool outputs to fit context budget", prunedCount))
 		return prunedHistory
 	}
 	return workHistory
 }
 
 func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.Response, bool, error) {
+	sink := a.getSink()
 	prevModel := a.ActiveModel()
 	rotationNotified := false
 	notifyOnce := func() {
@@ -186,30 +202,24 @@ func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.R
 		a.notifyModelRotation(prevModel)
 	}
 
-	sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
-	wrapWidth := 0
-	if ui.IsTerminalOutput(a.Out) {
-		wrapWidth = ui.TerminalWidth(a.Out)
-	}
-	printer := &streamPrinter{
-		out:      a.Out,
-		theme:    a.Theme,
-		secret:   a.APIKey,
-		maxWidth: wrapWidth,
+	sink.OnStatus("Thinking…")
+	redactor := &streamRedactor{
+		secret: a.APIKey,
 		onFirst: func() {
-			sp.Stop()
 			notifyOnce()
+		},
+		onChunk: func(chunk string) {
+			sink.OnTextDelta(chunk)
 		},
 	}
 
 	callStart := time.Now()
 	resp, err := a.Provider.GenerateStream(ctx, req, func(ev llm.StreamEvent) {
 		if ev.TextDelta != "" {
-			printer.Write(ev.TextDelta)
+			redactor.Write(ev.TextDelta)
 		}
 	})
 	callDur := time.Since(callStart)
-	sp.Stop()
 
 	if err != nil {
 		a.recordTrace(trace.Event{
@@ -218,13 +228,13 @@ func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.R
 			DurationMS: callDur.Milliseconds(),
 			Error:      llm.RedactSecret(err, a.APIKey).Error(),
 		})
-		printer.FinishLine()
+		sink.OnTextEnd()
 		notifyOnce()
-		return nil, printer.started, err
+		return nil, redactor.started, err
 	}
 
-	printer.Flush()
-	printer.FinishLine()
+	redactor.Flush()
+	sink.OnTextEnd()
 	notifyOnce()
 	if resp != nil {
 		u := resp.Usage
@@ -236,16 +246,17 @@ func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.R
 		})
 		a.Usage.Record(resp.Usage)
 	}
-	return resp, printer.started, nil
+	return resp, redactor.started, nil
 }
 
 func (a *Agent) executeToolCalls(ctx context.Context, calls []llm.ToolCall) (llm.Message, bool) {
+	sink := a.getSink()
 	responseParts := make([]llm.Part, 0, len(calls))
 	for _, call := range calls {
 		a.ToolCalls++
 		result := a.handleToolCall(ctx, call)
 		if ctx.Err() != nil {
-			fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
+			sink.OnCancelled()
 			return llm.Message{}, false
 		}
 		result = llm.RedactText(result, a.APIKey)
@@ -261,6 +272,9 @@ func (a *Agent) executeToolCalls(ctx context.Context, calls []llm.ToolCall) (llm
 }
 
 func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string) []llm.Message {
+	sink, cleanup := a.ensureSink()
+	defer cleanup()
+
 	turnCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
 
@@ -270,12 +284,11 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 		workHistory = a.pruneWorkHistory(workHistory)
 		resp, streamed, err := a.streamStep(turnCtx, a.buildGenerateRequest(workHistory))
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
+			if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
+				sink.OnCancelled()
 				return history
 			}
-			safeErr := ui.SanitizeTerminal(llm.RedactSecret(err, a.APIKey).Error())
-			fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Red("Error:")), safeErr)
+			sink.OnError(llm.RedactSecret(err, a.APIKey))
 			return history
 		}
 		if resp != nil && len(resp.Message.Parts) > 0 {
@@ -287,11 +300,7 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 			a.Turns++
 			if !streamed {
 				reply := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
-				if reply == "" {
-					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Green("●"), a.Theme.Dim("(empty response)"))
-				} else {
-					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Green("●"), ui.SanitizeTerminal(reply))
-				}
+				sink.OnTextFallback(reply, reply == "")
 			}
 			a.recordCommittedMessages(workHistory[len(history):])
 			return workHistory
@@ -305,23 +314,26 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 	}
 
 	a.Turns++
-	fmt.Fprintln(a.Out, a.Theme.Yellow("stopped: step limit reached"))
+	sink.OnNotice(NoticeWarn, "stopped: step limit reached")
 	workHistory = append(workHistory, llm.NewTextMessage(llm.RoleModel, "stopped: step limit reached"))
 	a.recordCommittedMessages(workHistory[len(history):])
 	return workHistory
 }
 
 func (a *Agent) CompactHistory(ctx context.Context, history []llm.Message) ([]llm.Message, error) {
+	sink, cleanup := a.ensureSink()
+	defer cleanup()
+
 	compactCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
 
 	reqHistory := append(slices.Clone(history), llm.NewTextMessage(llm.RoleUser, compactPrompt))
 	prevModel := a.ActiveModel()
-	sp := ui.StartSpinner(a.Out, a.Theme, "Compacting...")
+	sink.OnStatus("Compacting…")
 	callStart := time.Now()
 	resp, err := a.Provider.Generate(compactCtx, llm.GenerateRequest{Messages: reqHistory})
 	callDur := time.Since(callStart)
-	sp.Stop()
+	sink.OnStatus("")
 	a.notifyModelRotation(prevModel)
 	if err != nil {
 		a.recordTrace(trace.Event{
@@ -330,7 +342,7 @@ func (a *Agent) CompactHistory(ctx context.Context, history []llm.Message) ([]ll
 			DurationMS: callDur.Milliseconds(),
 			Error:      llm.RedactSecret(err, a.APIKey).Error(),
 		})
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || compactCtx.Err() != nil {
 			return history, context.Canceled
 		}
 		return history, llm.RedactSecret(err, a.APIKey)
