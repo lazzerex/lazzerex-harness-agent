@@ -188,6 +188,59 @@ func TestAskCommandApprovalAndPlanBadge(t *testing.T) {
 	}
 }
 
+func TestFormatModelListAndInteractivePickerState(t *testing.T) {
+	plain := Theme{Color: false}
+	models := []string{"model-alpha", "model-beta", "model-gamma"}
+
+	list := FormatModelList(models, "model-beta", plain)
+	if !strings.Contains(list, "▸ 2. model-beta (active)") || !strings.Contains(list, "1. model-alpha") {
+		t.Fatalf("unexpected model list:\n%s", list)
+	}
+
+	picker := FormatModelPicker(models, 0, "model-beta", plain)
+	if !strings.Contains(picker, "▸ 1. model-alpha") || !strings.Contains(picker, "2. model-beta (current)") || !strings.Contains(picker, "↑/↓ move") {
+		t.Fatalf("unexpected model picker:\n%s", picker)
+	}
+
+	if got := stepModelPickerArrow('A', 0, 3); got != 2 {
+		t.Fatalf("arrow up wrap = %d, want 2", got)
+	}
+	if got := stepModelPickerArrow('B', 2, 3); got != 0 {
+		t.Fatalf("arrow down wrap = %d, want 0", got)
+	}
+
+	next, act := stepModelPicker('j', 0, 3)
+	if next != 1 || act != pickerContinue {
+		t.Fatalf("j = (%d, %v), want (1, continue)", next, act)
+	}
+	next, act = stepModelPicker('k', 0, 3)
+	if next != 2 || act != pickerContinue {
+		t.Fatalf("k = (%d, %v), want (2, continue)", next, act)
+	}
+	next, act = stepModelPicker('\r', 1, 3)
+	if next != 1 || act != pickerConfirm {
+		t.Fatalf("enter = (%d, %v), want (1, confirm)", next, act)
+	}
+	next, act = stepModelPicker('3', 0, 3)
+	if next != 2 || act != pickerConfirm {
+		t.Fatalf("digit 3 = (%d, %v), want (2, confirm)", next, act)
+	}
+	_, act = stepModelPicker('q', 1, 3)
+	if act != pickerCancel {
+		t.Fatalf("q action = %v, want cancel", act)
+	}
+	_, act = stepModelPicker(3, 1, 3)
+	if act != pickerCancel {
+		t.Fatalf("Ctrl+C action = %v, want cancel", act)
+	}
+
+	var out bytes.Buffer
+	chosen, changed, err := SelectModelInteractive(strings.NewReader(""), &out, plain, models, "model-beta")
+	if err != nil || changed || chosen != "model-beta" {
+		t.Fatalf("non-TTY SelectModelInteractive = (%q, %v, %v)", chosen, changed, err)
+	}
+}
+
 func TestMatchSlashCommandsAndGhostSuffix(t *testing.T) {
 	all := MatchSlashCommands("/")
 	if len(all) != len(SlashCommands) {
