@@ -10,10 +10,12 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/trace"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
@@ -48,8 +50,33 @@ type Agent struct {
 	Checkpoints      *CheckpointStack
 	Policy           Policy
 	Sandbox          sandbox.Executor
+	Trace            *trace.Recorder
+	traceWarned      bool
 	workspaceContext string
 	workspaceLoaded  bool
+}
+
+func (a *Agent) recordTrace(ev trace.Event) {
+	if a.Trace == nil {
+		return
+	}
+	if err := a.Trace.Record(ev); err != nil && !a.traceWarned {
+		a.traceWarned = true
+		if a.Out != nil {
+			safe := ui.SanitizeInline(llm.RedactSecret(err, a.APIKey).Error())
+			fmt.Fprintf(a.Out, "%s trace write failed: %s\n", a.Theme.Yellow("Warning:"), safe)
+		}
+	}
+}
+
+func (a *Agent) recordCommittedMessages(msgs []llm.Message) {
+	if a.Trace == nil {
+		return
+	}
+	for i := range msgs {
+		msg := msgs[i]
+		a.recordTrace(trace.Event{Type: trace.EventMessage, Message: &msg})
+	}
 }
 
 func (a *Agent) ActiveModel() string {
@@ -131,6 +158,103 @@ func (a *Agent) buildGenerateRequest(messages []llm.Message) llm.GenerateRequest
 	}
 }
 
+func (a *Agent) pruneWorkHistory(workHistory []llm.Message) []llm.Message {
+	if a.MaxContextTokens <= 0 {
+		return workHistory
+	}
+	curTokens, _ := a.CurrentContextTokens(workHistory)
+	if est := EstimateHistoryTokens(workHistory); est > curTokens {
+		curTokens = est
+	}
+	prunedHistory, prunedCount := PruneHistory(workHistory, a.MaxContextTokens, curTokens)
+	if prunedCount > 0 {
+		a.Usage.PrunedOutputs += prunedCount
+		fmt.Fprintf(a.Out, "%s\n", a.Theme.Dim(fmt.Sprintf("pruned %d stale tool outputs to fit context budget", prunedCount)))
+		return prunedHistory
+	}
+	return workHistory
+}
+
+func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.Response, bool, error) {
+	prevModel := a.ActiveModel()
+	rotationNotified := false
+	notifyOnce := func() {
+		if rotationNotified {
+			return
+		}
+		rotationNotified = true
+		a.notifyModelRotation(prevModel)
+	}
+
+	sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
+	printer := &streamPrinter{
+		out:    a.Out,
+		theme:  a.Theme,
+		secret: a.APIKey,
+		onFirst: func() {
+			sp.Stop()
+			notifyOnce()
+		},
+	}
+
+	callStart := time.Now()
+	resp, err := a.Provider.GenerateStream(ctx, req, func(ev llm.StreamEvent) {
+		if ev.TextDelta != "" {
+			printer.Write(ev.TextDelta)
+		}
+	})
+	callDur := time.Since(callStart)
+	sp.Stop()
+
+	if err != nil {
+		a.recordTrace(trace.Event{
+			Type:       trace.EventLLMCall,
+			Model:      a.ActiveModel(),
+			DurationMS: callDur.Milliseconds(),
+			Error:      llm.RedactSecret(err, a.APIKey).Error(),
+		})
+		printer.FinishLine()
+		notifyOnce()
+		return nil, printer.started, err
+	}
+
+	printer.Flush()
+	printer.FinishLine()
+	notifyOnce()
+	if resp != nil {
+		u := resp.Usage
+		a.recordTrace(trace.Event{
+			Type:       trace.EventLLMCall,
+			Model:      a.ActiveModel(),
+			DurationMS: callDur.Milliseconds(),
+			Usage:      &u,
+		})
+		a.Usage.Record(resp.Usage)
+	}
+	return resp, printer.started, nil
+}
+
+func (a *Agent) executeToolCalls(ctx context.Context, calls []llm.ToolCall) (llm.Message, bool) {
+	responseParts := make([]llm.Part, 0, len(calls))
+	for _, call := range calls {
+		a.ToolCalls++
+		result := a.handleToolCall(ctx, call)
+		if ctx.Err() != nil {
+			fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
+			return llm.Message{}, false
+		}
+		result = llm.RedactText(result, a.APIKey)
+		responseParts = append(responseParts, llm.Part{
+			ToolResult: &llm.ToolResult{
+				ID:     call.ID,
+				Name:   call.Name,
+				Output: result,
+			},
+		})
+	}
+	return llm.Message{Role: llm.RoleUser, Parts: responseParts}, true
+}
+
 func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string) []llm.Message {
 	turnCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
@@ -138,50 +262,9 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 	workHistory := append(slices.Clone(history), llm.NewTextMessage(llm.RoleUser, input))
 
 	for step := 0; step < a.MaxSteps; step++ {
-		if a.MaxContextTokens > 0 {
-			curTokens, _ := a.CurrentContextTokens(workHistory)
-			if est := EstimateHistoryTokens(workHistory); est > curTokens {
-				curTokens = est
-			}
-			prunedHistory, prunedCount := PruneHistory(workHistory, a.MaxContextTokens, curTokens)
-			if prunedCount > 0 {
-				workHistory = prunedHistory
-				a.Usage.PrunedOutputs += prunedCount
-				fmt.Fprintf(a.Out, "%s\n", a.Theme.Dim(fmt.Sprintf("pruned %d stale tool outputs to fit context budget", prunedCount)))
-			}
-		}
-
-		req := a.buildGenerateRequest(workHistory)
-		prevModel := a.ActiveModel()
-		rotationNotified := false
-		notifyOnce := func() {
-			if rotationNotified {
-				return
-			}
-			rotationNotified = true
-			a.notifyModelRotation(prevModel)
-		}
-
-		sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
-		printer := &streamPrinter{
-			out:    a.Out,
-			theme:  a.Theme,
-			secret: a.APIKey,
-			onFirst: func() {
-				sp.Stop()
-				notifyOnce()
-			},
-		}
-
-		resp, err := a.Provider.GenerateStream(turnCtx, req, func(ev llm.StreamEvent) {
-			if ev.TextDelta != "" {
-				printer.Write(ev.TextDelta)
-			}
-		})
-		sp.Stop()
+		workHistory = a.pruneWorkHistory(workHistory)
+		resp, streamed, err := a.streamStep(turnCtx, a.buildGenerateRequest(workHistory))
 		if err != nil {
-			printer.FinishLine()
-			notifyOnce()
 			if errors.Is(err, context.Canceled) {
 				fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
 				return history
@@ -190,21 +273,14 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 			fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Red("Error:")), safeErr)
 			return history
 		}
-		printer.Flush()
-		printer.FinishLine()
-		notifyOnce()
-
-		if resp != nil {
-			a.Usage.Record(resp.Usage)
-			if len(resp.Message.Parts) > 0 {
-				workHistory = append(workHistory, resp.Message)
-			}
+		if resp != nil && len(resp.Message.Parts) > 0 {
+			workHistory = append(workHistory, resp.Message)
 		}
 
 		calls := resp.ToolCalls()
 		if len(calls) == 0 {
 			a.Turns++
-			if !printer.started {
+			if !streamed {
 				reply := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
 				if reply == "" {
 					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), a.Theme.Dim("(empty response)"))
@@ -212,35 +288,21 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), ui.SanitizeTerminal(reply))
 				}
 			}
+			a.recordCommittedMessages(workHistory[len(history):])
 			return workHistory
 		}
 
-		responseParts := make([]llm.Part, 0, len(calls))
-		for _, call := range calls {
-			a.ToolCalls++
-			result := a.handleToolCall(turnCtx, call)
-			if turnCtx.Err() != nil {
-				fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
-				return history
-			}
-			result = llm.RedactText(result, a.APIKey)
-			responseParts = append(responseParts, llm.Part{
-				ToolResult: &llm.ToolResult{
-					ID:     call.ID,
-					Name:   call.Name,
-					Output: result,
-				},
-			})
+		toolMsg, ok := a.executeToolCalls(turnCtx, calls)
+		if !ok {
+			return history
 		}
-		workHistory = append(workHistory, llm.Message{
-			Role:  llm.RoleUser,
-			Parts: responseParts,
-		})
+		workHistory = append(workHistory, toolMsg)
 	}
 
 	a.Turns++
 	fmt.Fprintln(a.Out, a.Theme.Yellow("stopped: step limit reached"))
 	workHistory = append(workHistory, llm.NewTextMessage(llm.RoleModel, "stopped: step limit reached"))
+	a.recordCommittedMessages(workHistory[len(history):])
 	return workHistory
 }
 
@@ -251,15 +313,30 @@ func (a *Agent) CompactHistory(ctx context.Context, history []llm.Message) ([]ll
 	reqHistory := append(slices.Clone(history), llm.NewTextMessage(llm.RoleUser, compactPrompt))
 	prevModel := a.ActiveModel()
 	sp := ui.StartSpinner(a.Out, a.Theme, "Compacting...")
+	callStart := time.Now()
 	resp, err := a.Provider.Generate(compactCtx, llm.GenerateRequest{Messages: reqHistory})
+	callDur := time.Since(callStart)
 	sp.Stop()
 	a.notifyModelRotation(prevModel)
 	if err != nil {
+		a.recordTrace(trace.Event{
+			Type:       trace.EventLLMCall,
+			Model:      a.ActiveModel(),
+			DurationMS: callDur.Milliseconds(),
+			Error:      llm.RedactSecret(err, a.APIKey).Error(),
+		})
 		if errors.Is(err, context.Canceled) {
 			return history, context.Canceled
 		}
 		return history, llm.RedactSecret(err, a.APIKey)
 	}
+	u := resp.Usage
+	a.recordTrace(trace.Event{
+		Type:       trace.EventLLMCall,
+		Model:      a.ActiveModel(),
+		DurationMS: callDur.Milliseconds(),
+		Usage:      &u,
+	})
 	a.Usage.Record(resp.Usage)
 	summary := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
 	if summary == "" {
@@ -270,6 +347,7 @@ func (a *Agent) CompactHistory(ctx context.Context, history []llm.Message) ([]ll
 		llm.NewTextMessage(llm.RoleModel, summary),
 	}
 	a.Usage.LastPromptTokens = EstimateHistoryTokens(compacted)
+	a.recordTrace(trace.Event{Type: trace.EventCompact, History: compacted})
 	return compacted, nil
 }
 
@@ -290,91 +368,4 @@ func EstimateHistoryTokens(history []llm.Message) int {
 		}
 	}
 	return chars / 4
-}
-
-type streamPrinter struct {
-	out      io.Writer
-	theme    ui.Theme
-	secret   string
-	onFirst  func()
-	buf      string
-	started  bool
-	lastByte byte
-}
-
-func (p *streamPrinter) Write(delta string) {
-	if delta == "" {
-		return
-	}
-	p.buf += delta
-	if p.secret != "" {
-		p.buf = llm.RedactText(p.buf, p.secret)
-	}
-	hold := pendingSecretPrefixLen(p.buf, p.secret)
-	if hold == 0 && strings.HasSuffix(p.buf, "\r") {
-		hold = 1
-	}
-	readyLen := len(p.buf) - hold
-	if readyLen <= 0 {
-		return
-	}
-	ready := p.buf[:readyLen]
-	p.buf = p.buf[readyLen:]
-	p.emit(ready)
-}
-
-func (p *streamPrinter) Flush() {
-	if p.buf == "" {
-		return
-	}
-	rem := p.buf
-	p.buf = ""
-	if p.secret != "" {
-		rem = llm.RedactText(rem, p.secret)
-	}
-	p.emit(rem)
-}
-
-func (p *streamPrinter) emit(text string) {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	if !p.started {
-		text = strings.TrimLeft(text, " \t\r\n")
-		if text == "" {
-			return
-		}
-		if p.onFirst != nil {
-			p.onFirst()
-		}
-		fmt.Fprintf(p.out, "%s ", p.theme.Bold(p.theme.Green("Agent:")))
-		p.started = true
-	}
-	safe := ui.SanitizeTerminal(text)
-	if safe == "" {
-		return
-	}
-	fmt.Fprint(p.out, safe)
-	p.lastByte = safe[len(safe)-1]
-}
-
-func (p *streamPrinter) FinishLine() {
-	if p.started && p.lastByte != '\n' {
-		fmt.Fprintln(p.out)
-		p.lastByte = '\n'
-	}
-}
-
-func pendingSecretPrefixLen(s, secret string) int {
-	if secret == "" || s == "" {
-		return 0
-	}
-	maxLen := len(secret) - 1
-	if maxLen > len(s) {
-		maxLen = len(s)
-	}
-	for n := maxLen; n > 0; n-- {
-		if strings.HasPrefix(secret, s[len(s)-n:]) {
-			return n
-		}
-	}
-	return 0
 }
