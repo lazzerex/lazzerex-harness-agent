@@ -101,9 +101,11 @@ internal/
 | Command | Action |
 |---|---|
 | `/help` | Show commands and tools |
-| `/status` | Show active model, workdir, turns, tool calls, and approximate context tokens |
-| `/model [name]` | Show or switch the active Gemini model for the current session |
+| `/status` | Show active model, mode, sandbox backend, workdir, turns, tool calls, and token usage |
+| `/mode [ask\|plan]` | Switch between interactive approval mode (`ask`) and read-only planning mode (`plan`) |
+| `/model [#\|name\|next]` | Open interactive arrow-key model picker on TTY, or switch by number/name/next |
 | `/compact` | Ask Gemini to summarize in-memory history to free context |
+| `/undo` | Revert the last approved file write or edit |
 | `/tree` | Show a bounded directory tree of `AGENT_WORKDIR` (depth 3, max 100 entries) |
 | `/clear`, `/reset` | Clear in-memory conversation history and counters |
 | `/exit`, `/quit` | Exit |
@@ -118,17 +120,25 @@ exiting the CLI.
 Prerequisites: Go 1.27+ (matching `go.mod`), Linux, and a Gemini API key from
 [Google AI Studio](https://aistudio.google.com/apikey).
 
-Copy the environment template and set `GEMINI_API_KEY`:
+Copy the environment template and set `GEMINI_API_KEY` and `GEMINI_MODELS` (comma-separated Gemini model IDs; the first is active and the rest are used for automatic rotation on rate limits):
 
 ```bash
 cp .env.example .env
 chmod 600 .env
 ```
 
-Or export it in your shell (shell environment variables override `.env`):
+Example `.env`:
+
+```dotenv
+GEMINI_API_KEY=your-api-key
+GEMINI_MODELS=your-first-model,your-fallback-model
+```
+
+Or export them in your shell (shell environment variables override `.env`):
 
 ```bash
 export GEMINI_API_KEY="your-api-key"
+export GEMINI_MODELS="your-first-model,your-fallback-model"
 ```
 
 Start the CLI:
@@ -137,15 +147,26 @@ Start the CLI:
 go run .
 ```
 
+On non-Linux hosts (macOS / Windows), run with Docker:
+
+```bash
+docker build -t lazzerex-harness-agent .
+docker run --rm -it \
+  -e GEMINI_API_KEY="$GEMINI_API_KEY" \
+  -e GEMINI_MODELS="$GEMINI_MODELS" \
+  -v "$PWD/workspace:/workspace" \
+  lazzerex-harness-agent
+```
+
 Expected startup output:
 
 ```text
-╭─ lazzerex-harness ────────────────────────────────────────────────╮
-│ model     <model>                                                 │
-│ workdir   ./workspace                                             │
-│ steps     15  ·  approval:  y/n for writes & commands             │
-│ commands: /help  /status  /model  /compact  /tree  /clear  /exit  │
-╰───────────────────────────────────────────────────────────────────╯
+╭─ lazzerex-harness ─────────────────────────────────────────────────────╮
+│ model     <model>                                                      │
+│ workdir   ./workspace                                                  │
+│ steps     15  ·  sandbox: bwrap  ·  mode: ask                          │
+│ commands: /help  /status  /mode  /model  /compact  /undo  /tree  /exit │
+╰────────────────────────────────────────────────────────────────────────╯
 
 ./workspace · <model> · 0 turns · ~0 tok
 ❯
@@ -156,20 +177,26 @@ Expected startup output:
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `GEMINI_API_KEY` | yes | none | Gemini API key |
-| `GEMINI_MODEL` | no | built-in Gemini default | Override the Gemini model name |
+| `GEMINI_MODELS` | yes | none | Comma-separated list of Gemini model IDs (first is active; remaining models rotate automatically on `429`/`503`) |
 | `AGENT_WORKDIR` | no | `./workspace` | Working directory for file tools and commands |
 | `AGENT_MAX_STEPS` | no | `15` | Max agent loop iterations per request |
+| `AGENT_MAX_CONTEXT_TOKENS` | no | `64000` | Prompt token budget before auto-pruning stale tool outputs |
+| `AGENT_SANDBOX` | no | `auto` | Linux command sandbox backend (`auto`, `bwrap`, `landlock`, or `off`) |
 | `NO_COLOR` | no | unset | Set to any non-empty value to disable ANSI colors |
 
 The startup `.env` loader accepts regular files up to 64 KB (rejecting symlinks),
-reads only the four application keys above, and never mutates the process
-environment.
+reads only the allowlisted application keys above, and never mutates the process
+environment. Model names are validated against a strict `[A-Za-z0-9._-]`
+allowlist (max 128 chars, no `..`).
 
 ## Security
 
-- **`run_command` is not an OS sandbox.** Approved commands run via `sh -c` with
-  your user permissions. Read the exact command text (and any risky-pattern
-  warning) before answering `y`.
+- **Linux command sandbox (`bwrap` / Landlock).** Under `AGENT_SANDBOX=auto`
+  (default), `run_command` runs inside Bubblewrap (`--unshare-all`, read-only
+  system directories, private `/tmp`, read-write `AGENT_WORKDIR`, masked `.env*`)
+  or falls back to pure-Go Landlock LSM. If neither is available, startup prints
+  a warning and proposals show `[sandbox: off]`. Always review the exact command
+  text before approving.
 - **File confinement.** File tools resolve paths through `internal/sandbox` and
   open them via Go `os.OpenRoot`, rejecting absolute paths, `..` escapes,
   escaping or dangling symlinks, FIFOs/devices, `.git`, and `.env` / `.env.*`.
