@@ -74,3 +74,15 @@ func AskCommandApproval(reader *bufio.Reader, out io.Writer, theme Theme, propos
 		return ApprovalDenied, nil
 	}
 }
+
+func FormatModelList(models []string, current string, theme Theme) string {
+	lines := make([]string, 0, len(models))
+	for i, model := range models {
+		if model == current {
+			lines = append(lines, fmt.Sprintf("%s %d. %s %s", theme.Cyan("▸"), i+1, theme.Bold(model), theme.Dim("(active)")))
+		} else {
+			lines = append(lines, fmt.Sprintf("  %d. %s", i+1, model))
+		}
+	}
+	return RenderOpenFrame("Models", strings.Join(lines, "\n"), theme.Cyan, theme)
+}
