@@ -124,8 +124,8 @@ func RenderBanner(out io.Writer, theme Theme, model, workdir, sandboxBackend str
 		sandboxLabel = theme.Yellow(sandboxBackend)
 	}
 	rows := []string{
-		fmt.Sprintf("%s  %s", theme.Dim("model   "), theme.Bold(model)),
-		fmt.Sprintf("%s  %s", theme.Dim("workdir "), workdir),
+		fmt.Sprintf("%s  %s", theme.Dim("model   "), theme.Bold(SanitizeInline(model))),
+		fmt.Sprintf("%s  %s", theme.Dim("workdir "), SanitizeInline(workdir)),
 		fmt.Sprintf("%s  %d  %s %s  %s %s", theme.Dim("steps   "), maxSteps, theme.Dim("·  sandbox:"), sandboxLabel, theme.Dim("·  mode:"), theme.Cyan("ask")),
 		theme.Dim("commands: /help  /status  /mode  /model  /compact  /undo  /tree  /exit"),
 	}
@@ -141,7 +141,7 @@ func RenderPrompt(out io.Writer, theme Theme, model, workdir, mode string, turns
 	if exactTokens {
 		tokDisplay = fmt.Sprintf("%d tok", tokens)
 	}
-	status := fmt.Sprintf("%s · %s · %d %s · %s", workdir, model, turns, turnWord, tokDisplay)
+	status := fmt.Sprintf("%s · %s · %d %s · %s", SanitizeInline(workdir), SanitizeInline(model), turns, turnWord, tokDisplay)
 	prefix := ""
 	if mode == "plan" {
 		prefix = theme.Bold(theme.Cyan("[plan]")) + " "
