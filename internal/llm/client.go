@@ -1,11 +1,13 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
-	"strings"
+	"slices"
 	"time"
 
 	"google.golang.org/genai"
@@ -14,9 +16,9 @@ import (
 const (
 	MaxTransientRetries = 3
 	baseRetryDelay      = 2 * time.Second
-	MaxModelNameLen     = 128
-	MaxModelPoolSize    = 20
 )
+
+var _ Provider = (*Client)(nil)
 
 type Client struct {
 	client *genai.Client
@@ -25,54 +27,12 @@ type Client struct {
 	apiKey string
 }
 
-func ValidateModelName(name string) error {
-	if len(name) == 0 || len(name) > MaxModelNameLen {
-		return fmt.Errorf("invalid model name length (must be 1-%d chars)", MaxModelNameLen)
-	}
-	if strings.Contains(name, "..") {
-		return fmt.Errorf("invalid model name %q: must not contain '..'", name)
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if i == 0 && !isAlphaNum {
-			return fmt.Errorf("invalid model name %q: must start with alphanumeric character", name)
-		}
-		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
-			return fmt.Errorf("invalid model name %q: contains disallowed character", name)
-		}
-	}
-	return nil
+type streamPartialError struct {
+	err error
 }
 
-func ParseModelList(raw string) ([]string, error) {
-	return validateModels(strings.Split(raw, ","))
-}
-
-func validateModels(rawModels []string) ([]string, error) {
-	seen := make(map[string]bool, len(rawModels))
-	models := make([]string, 0, len(rawModels))
-	for _, part := range rawModels {
-		m := strings.TrimSpace(part)
-		if m == "" {
-			continue
-		}
-		if err := ValidateModelName(m); err != nil {
-			return nil, err
-		}
-		if seen[m] {
-			continue
-		}
-		seen[m] = true
-		models = append(models, m)
-		if len(models) > MaxModelPoolSize {
-			return nil, fmt.Errorf("too many models configured (max %d)", MaxModelPoolSize)
-		}
-	}
-	if len(models) == 0 {
-		return nil, errors.New("must contain at least one model")
-	}
-	return models, nil
+func (e streamPartialError) Error() string {
+	return e.err.Error()
 }
 
 func NewClient(ctx context.Context, apiKey string, models []string) (*Client, error) {
@@ -113,17 +73,19 @@ func (c *Client) SetModel(model string) {
 	c.model = model
 }
 
-func (c *Client) Generate(
-	ctx context.Context,
-	history []*genai.Content,
-	config *genai.GenerateContentConfig,
-) (*genai.GenerateContentResponse, error) {
+func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*Response, error) {
+	contents := toGenaiContents(req.Messages)
+	cfg := toGenaiConfig(req)
 	resp, usedModel, err := generateWithModelRotation(
 		ctx,
 		c.model,
 		c.models,
-		func(callCtx context.Context, model string) (*genai.GenerateContentResponse, error) {
-			return c.client.Models.GenerateContent(callCtx, model, history, config)
+		func(callCtx context.Context, model string) (*Response, error) {
+			raw, err := c.client.Models.GenerateContent(callCtx, model, contents, cfg)
+			if err != nil {
+				return nil, err
+			}
+			return fromGenaiResponse(raw), nil
 		},
 		sleepWithContext,
 	)
@@ -131,91 +93,283 @@ func (c *Client) Generate(
 		c.model = usedModel
 	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, context.Canceled
-		}
-		if IsRateLimitError(err) {
-			if len(c.models) > 1 {
-				return nil, fmt.Errorf("rate limit reached across all %d models; wait a moment and try again", len(c.models))
-			}
-			return nil, errors.New("rate limit reached after retries; wait a moment and try again")
-		}
-		if IsServiceUnavailableError(err) {
-			return nil, errors.New("Gemini service temporarily unavailable after retries; try again shortly")
-		}
-		return nil, RedactSecret(err, c.apiKey)
+		return nil, c.formatError(err)
 	}
 	return resp, nil
 }
 
-func buildModelPool(active string, base []string) []string {
-	seen := make(map[string]bool, len(base)+1)
-	out := make([]string, 0, len(base)+1)
-	if active != "" {
-		inBase := false
-		for _, m := range base {
-			if m == active {
-				inBase = true
-				break
+func (c *Client) GenerateStream(ctx context.Context, req GenerateRequest, onEvent func(StreamEvent)) (*Response, error) {
+	contents := toGenaiContents(req.Messages)
+	cfg := toGenaiConfig(req)
+	resp, usedModel, err := generateWithModelRotation(
+		ctx,
+		c.model,
+		c.models,
+		func(callCtx context.Context, model string) (*Response, error) {
+			seq := c.client.Models.GenerateContentStream(callCtx, model, contents, cfg)
+			streamResp, emitted, err := consumeStream(seq, func(ev StreamEvent) {
+				if model != c.model {
+					c.model = model
+				}
+				if onEvent != nil {
+					onEvent(ev)
+				}
+			})
+			if err != nil {
+				if emitted {
+					return nil, streamPartialError{err: err}
+				}
+				return nil, err
 			}
-		}
-		if !inBase {
-			seen[active] = true
-			out = append(out, active)
-		}
+			return streamResp, nil
+		},
+		sleepWithContext,
+	)
+	if usedModel != "" && usedModel != c.model {
+		c.model = usedModel
 	}
-	for _, m := range base {
-		m = strings.TrimSpace(m)
-		if m == "" || seen[m] {
+	if err != nil {
+		return nil, c.formatError(err)
+	}
+	return resp, nil
+}
+
+func (c *Client) formatError(err error) error {
+	var partial streamPartialError
+	if errors.As(err, &partial) {
+		err = partial.err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if IsRateLimitError(err) {
+		if len(c.models) > 1 {
+			return fmt.Errorf("rate limit reached across all %d models; wait a moment and try again", len(c.models))
+		}
+		return errors.New("rate limit reached after retries; wait a moment and try again")
+	}
+	if IsServiceUnavailableError(err) {
+		return errors.New("Gemini service temporarily unavailable after retries; try again shortly")
+	}
+	return RedactSecret(err, c.apiKey)
+}
+
+func consumeStream(
+	seq iter.Seq2[*genai.GenerateContentResponse, error],
+	onEvent func(StreamEvent),
+) (*Response, bool, error) {
+	var parts []Part
+	var usage Usage
+	emitted := false
+
+	for chunk, err := range seq {
+		if err != nil {
+			return nil, emitted, err
+		}
+		if chunk == nil {
 			continue
 		}
-		seen[m] = true
-		out = append(out, m)
+		if u := ExtractUsage(chunk); u != (Usage{}) {
+			usage = u
+		}
+		if len(chunk.Candidates) == 0 || chunk.Candidates[0] == nil || chunk.Candidates[0].Content == nil {
+			continue
+		}
+		for _, gp := range chunk.Candidates[0].Content.Parts {
+			part, ok := fromGenaiPart(gp)
+			if !ok {
+				continue
+			}
+			parts = appendOrMergePart(parts, part)
+			if !part.Thought && part.ToolCall == nil && part.ToolResult == nil && part.Text != "" {
+				emitted = true
+				if onEvent != nil {
+					onEvent(StreamEvent{TextDelta: part.Text})
+				}
+			}
+		}
 	}
-	if len(out) == 0 && active != "" {
-		out = append(out, active)
+
+	resp := &Response{
+		Message: Message{
+			Role:  RoleModel,
+			Parts: parts,
+		},
+		Usage: usage,
+	}
+	if onEvent != nil {
+		onEvent(StreamEvent{Done: true, Response: resp})
+	}
+	return resp, emitted, nil
+}
+
+func appendOrMergePart(parts []Part, part Part) []Part {
+	if part.ToolCall == nil && part.ToolResult == nil && len(part.ThoughtSignature) == 0 && len(parts) > 0 {
+		last := &parts[len(parts)-1]
+		if last.ToolCall == nil && last.ToolResult == nil && len(last.ThoughtSignature) == 0 && last.Thought == part.Thought {
+			last.Text += part.Text
+			return parts
+		}
+	}
+	return append(parts, part)
+}
+
+func toGenaiContents(messages []Message) []*genai.Content {
+	contents := make([]*genai.Content, 0, len(messages))
+	for _, msg := range messages {
+		gparts := make([]*genai.Part, 0, len(msg.Parts))
+		for _, p := range msg.Parts {
+			if gp := toGenaiPart(p); gp != nil {
+				gparts = append(gparts, gp)
+			}
+		}
+		if len(gparts) == 0 {
+			continue
+		}
+		var role genai.Role = genai.RoleUser
+		if msg.Role == RoleModel {
+			role = genai.RoleModel
+		}
+		contents = append(contents, genai.NewContentFromParts(gparts, role))
+	}
+	return contents
+}
+
+func toGenaiPart(p Part) *genai.Part {
+	if p.ToolCall != nil {
+		return &genai.Part{
+			FunctionCall: &genai.FunctionCall{
+				ID:   p.ToolCall.ID,
+				Name: p.ToolCall.Name,
+				Args: p.ToolCall.Args,
+			},
+			ThoughtSignature: bytes.Clone(p.ThoughtSignature),
+		}
+	}
+	if p.ToolResult != nil {
+		return &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:       p.ToolResult.ID,
+				Name:     p.ToolResult.Name,
+				Response: map[string]any{"output": p.ToolResult.Output},
+			},
+		}
+	}
+	if p.Text == "" && !p.Thought && len(p.ThoughtSignature) == 0 {
+		return nil
+	}
+	return &genai.Part{
+		Text:             p.Text,
+		Thought:          p.Thought,
+		ThoughtSignature: bytes.Clone(p.ThoughtSignature),
+	}
+}
+
+func toGenaiConfig(req GenerateRequest) *genai.GenerateContentConfig {
+	if req.SystemPrompt == "" && len(req.Tools) == 0 {
+		return nil
+	}
+	cfg := &genai.GenerateContentConfig{}
+	if req.SystemPrompt != "" {
+		cfg.SystemInstruction = genai.NewContentFromText(req.SystemPrompt, genai.RoleUser)
+	}
+	if len(req.Tools) > 0 {
+		decls := make([]*genai.FunctionDeclaration, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			props := make(map[string]*genai.Schema, len(td.Parameters))
+			for name, param := range td.Parameters {
+				schemaType := genai.TypeString
+				if param.Type == ParamInteger {
+					schemaType = genai.TypeInteger
+				}
+				props[name] = &genai.Schema{
+					Type:        schemaType,
+					Description: param.Description,
+				}
+			}
+			decls = append(decls, &genai.FunctionDeclaration{
+				Name:        td.Name,
+				Description: td.Description,
+				Parameters: &genai.Schema{
+					Type:       genai.TypeObject,
+					Properties: props,
+					Required:   slices.Clone(td.Required),
+				},
+			})
+		}
+		cfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
+	}
+	return cfg
+}
+
+func fromGenaiResponse(resp *genai.GenerateContentResponse) *Response {
+	out := &Response{
+		Message: Message{Role: RoleModel},
+		Usage:   ExtractUsage(resp),
+	}
+	if resp == nil {
+		return out
+	}
+	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
+		for _, gp := range resp.Candidates[0].Content.Parts {
+			if part, ok := fromGenaiPart(gp); ok {
+				out.Message.Parts = append(out.Message.Parts, part)
+			}
+		}
+		return out
+	}
+	if text := resp.Text(); text != "" {
+		out.Message.Parts = []Part{{Text: text}}
 	}
 	return out
 }
 
-func rotationOrder(current string, pool []string) []string {
-	models := buildModelPool(current, pool)
-	if len(models) <= 1 || current == "" {
-		return models
+func fromGenaiPart(gp *genai.Part) (Part, bool) {
+	if gp == nil {
+		return Part{}, false
 	}
-	start := 0
-	for i, m := range models {
-		if m == current {
-			start = i
-			break
-		}
+	if gp.FunctionCall != nil {
+		return Part{
+			ToolCall: &ToolCall{
+				ID:   gp.FunctionCall.ID,
+				Name: gp.FunctionCall.Name,
+				Args: gp.FunctionCall.Args,
+			},
+			ThoughtSignature: bytes.Clone(gp.ThoughtSignature),
+		}, true
 	}
-	ordered := make([]string, 0, len(models))
-	ordered = append(ordered, models[start:]...)
-	ordered = append(ordered, models[:start]...)
-	return ordered
-}
-
-func NextModel(current string, pool []string) (string, bool) {
-	ordered := rotationOrder(current, pool)
-	if len(ordered) <= 1 {
-		return current, false
+	if gp.FunctionResponse != nil {
+		out, _ := gp.FunctionResponse.Response["output"].(string)
+		return Part{
+			ToolResult: &ToolResult{
+				ID:     gp.FunctionResponse.ID,
+				Name:   gp.FunctionResponse.Name,
+				Output: out,
+			},
+		}, true
 	}
-	return ordered[1], true
+	if gp.Text == "" && !gp.Thought && len(gp.ThoughtSignature) == 0 {
+		return Part{}, false
+	}
+	return Part{
+		Text:             gp.Text,
+		Thought:          gp.Thought,
+		ThoughtSignature: bytes.Clone(gp.ThoughtSignature),
+	}, true
 }
 
 func generateWithModelRotation(
 	ctx context.Context,
 	current string,
 	pool []string,
-	call func(context.Context, string) (*genai.GenerateContentResponse, error),
+	call func(context.Context, string) (*Response, error),
 	sleep func(context.Context, time.Duration) error,
-) (*genai.GenerateContentResponse, string, error) {
+) (*Response, string, error) {
 	candidates := rotationOrder(current, pool)
 	if len(candidates) <= 1 {
 		resp, err := generateWithRetry(
 			ctx,
-			func(callCtx context.Context) (*genai.GenerateContentResponse, error) {
+			func(callCtx context.Context) (*Response, error) {
 				return call(callCtx, current)
 			},
 			sleep,
@@ -244,22 +398,11 @@ func generateWithModelRotation(
 	return nil, current, lastErr
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 func generateWithRetry(
 	ctx context.Context,
-	call func(context.Context) (*genai.GenerateContentResponse, error),
+	call func(context.Context) (*Response, error),
 	sleep func(context.Context, time.Duration) error,
-) (*genai.GenerateContentResponse, error) {
+) (*Response, error) {
 	var lastErr error
 	for attempt := 0; attempt <= MaxTransientRetries; attempt++ {
 		resp, err := call(ctx)
@@ -278,6 +421,10 @@ func generateWithRetry(
 }
 
 func isRetryableAPIError(err error) bool {
+	var partial streamPartialError
+	if errors.As(err, &partial) {
+		return false
+	}
 	return IsRateLimitError(err) || IsServiceUnavailableError(err)
 }
 
@@ -309,13 +456,6 @@ func extractAPIError(err error) (int, string, bool) {
 	return 0, "", false
 }
 
-type Usage struct {
-	PromptTokens int
-	OutputTokens int
-	CachedTokens int
-	TotalTokens  int
-}
-
 func ExtractUsage(resp *genai.GenerateContentResponse) Usage {
 	if resp == nil || resp.UsageMetadata == nil {
 		return Usage{}
@@ -327,39 +467,4 @@ func ExtractUsage(resp *genai.GenerateContentResponse) Usage {
 		CachedTokens: int(m.CachedContentTokenCount),
 		TotalTokens:  int(m.TotalTokenCount),
 	}
-}
-
-func ResponseContent(resp *genai.GenerateContentResponse) *genai.Content {
-	if resp == nil {
-		return nil
-	}
-	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil && resp.Candidates[0].Content != nil {
-		content := resp.Candidates[0].Content
-		if content.Role == "" {
-			content.Role = genai.RoleModel
-		}
-		return content
-	}
-	if text := resp.Text(); text != "" {
-		return genai.NewContentFromText(text, genai.RoleModel)
-	}
-	return nil
-}
-
-func RedactSecret(err error, secret string) error {
-	if err == nil || secret == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, secret) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, secret, "[REDACTED]"))
-}
-
-func RedactText(text, secret string) string {
-	if secret == "" || !strings.Contains(text, secret) {
-		return text
-	}
-	return strings.ReplaceAll(text, secret, "[REDACTED]")
 }
