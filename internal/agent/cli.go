@@ -319,13 +319,27 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 	var promptHistory []string
 
 	for {
+		var meta ui.PromptMeta
 		if ag != nil {
 			tokens, exact := ag.CurrentContextTokens(history)
-			ui.RenderPrompt(out, theme, ag.ActiveModel(), ag.Workdir, string(ag.Policy.ActiveMode()), ag.Turns, tokens, exact)
-		} else {
-			fmt.Fprint(out, "\n"+theme.Bold(theme.Cyan("❯ ")))
+			meta = ui.PromptMeta{
+				Model:       ag.ActiveModel(),
+				Workdir:     ag.Workdir,
+				Mode:        string(ag.Policy.ActiveMode()),
+				Sandbox:     ag.Sandbox.ActiveBackend(),
+				Turns:       ag.Turns,
+				Tokens:      tokens,
+				ExactTokens: exact,
+			}
 		}
-		line, ok, err := ui.ReadPromptLine(in, reader, out, theme, promptHistory)
+		if !interactive {
+			if ag != nil {
+				ui.RenderPrompt(out, theme, meta)
+			} else {
+				fmt.Fprint(out, "\n"+theme.Bold(theme.Cyan("❯ ")))
+			}
+		}
+		line, ok, err := ui.ReadPromptLine(in, reader, out, theme, meta, promptHistory)
 		if err != nil {
 			return err
 		}
