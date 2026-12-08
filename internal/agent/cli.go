@@ -315,23 +315,15 @@ func RunChatLoop(ctx context.Context, ag *Agent, in io.Reader, out io.Writer) er
 			ag.Checkpoints = &CheckpointStack{}
 		}
 	}
+	if interactive && reader.Buffered() == 0 {
+		return runInteractiveApp(ctx, ag, in, out, theme)
+	}
+
 	var history []llm.Message
 	var promptHistory []string
 
 	for {
-		var meta ui.PromptMeta
-		if ag != nil {
-			tokens, exact := ag.CurrentContextTokens(history)
-			meta = ui.PromptMeta{
-				Model:       ag.ActiveModel(),
-				Workdir:     ag.Workdir,
-				Mode:        string(ag.Policy.ActiveMode()),
-				Sandbox:     ag.Sandbox.ActiveBackend(),
-				Turns:       ag.Turns,
-				Tokens:      tokens,
-				ExactTokens: exact,
-			}
-		}
+		meta := buildPromptMeta(ag, history)
 		if !interactive {
 			if ag != nil {
 				ui.RenderPrompt(out, theme, meta)
