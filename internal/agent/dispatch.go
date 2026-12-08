@@ -30,18 +30,18 @@ func (a *Agent) recordToolTrace(tool, decision string, dur time.Duration, err er
 func (a *Agent) logToolResult(icon, label, result string, err error, elapsed time.Duration) string {
 	dur := ui.FormatDurationShort(elapsed)
 	if err != nil {
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Dim("· error ("+dur+")"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Dim("· error ("+dur+")"))
 		return "ERROR: " + err.Error()
 	}
 	summary := ui.SummarizeOutput(result)
-	fmt.Fprintf(a.Out, "%s %s %s\n", icon, label, a.Theme.Dim(fmt.Sprintf("· %s (%s)", summary, dur)))
+	fmt.Fprintf(a.Out, "  %s %s %s\n", icon, label, a.Theme.Dim(fmt.Sprintf("· %s (%s)", summary, dur)))
 	return result
 }
 
 func (a *Agent) runApprovalTool(tool, label, proposal string, propErr error, exec func() (string, error)) string {
 	if propErr != nil {
 		a.recordToolTrace(tool, "blocked", 0, propErr)
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
 		return "ERROR: " + propErr.Error()
 	}
 	approved, err := ui.AskApproval(a.Reader, a.Out, a.Theme, proposal)
@@ -51,7 +51,7 @@ func (a *Agent) runApprovalTool(tool, label, proposal string, propErr error, exe
 	}
 	if !approved {
 		a.recordToolTrace(tool, "denied", 0, nil)
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
 		return DeniedToolResult
 	}
 	start := time.Now()
@@ -71,14 +71,14 @@ func (a *Agent) shuntOutput(result string) string {
 func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal string, propErr error) string {
 	if propErr != nil {
 		a.recordToolTrace("run_command", "blocked", 0, propErr)
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
 		return "ERROR: " + propErr.Error()
 	}
 	risky := tools.CommandRiskWarning(command) != ""
 	decisionLabel := "approved"
 	if !risky && a.Policy.IsCommandAllowed(command) {
 		decisionLabel = "session_allow"
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Cyan("●"), label, a.Theme.Dim("· session allow"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Cyan("●"), label, a.Theme.Dim("· session allow"))
 	} else {
 		decision, err := ui.AskCommandApproval(a.Reader, a.Out, a.Theme, proposal, !risky)
 		if err != nil {
@@ -87,7 +87,7 @@ func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal str
 		}
 		if decision == ui.ApprovalDenied {
 			a.recordToolTrace("run_command", "denied", 0, nil)
-			fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
+			fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
 			return DeniedToolResult
 		}
 		if decision == ui.ApprovalAlways && !risky {
@@ -106,7 +106,7 @@ func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal str
 func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 	if !a.Policy.IsToolAllowed(call.Name) {
 		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("disabled in plan mode"))
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
 		return fmt.Sprintf("ERROR: tool %q is disabled in plan mode (read-only)", call.Name)
 	}
 	switch call.Name {
@@ -259,7 +259,7 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 
 	default:
 		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("unknown tool"))
-		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· unknown tool"))
+		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· unknown tool"))
 		return fmt.Sprintf("ERROR: unknown tool %q", call.Name)
 	}
 }
