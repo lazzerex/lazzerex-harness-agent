@@ -6,10 +6,16 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/lazzerex/lazzerex-harness-agent/actions/workflows/ci.yml"><img src="https://github.com/lazzerex/lazzerex-harness-agent/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white" alt="Go 1.27" />
   <img src="https://img.shields.io/badge/Gemini-API-8E75B2?logo=googlegemini&logoColor=white" alt="Gemini API" />
   <img src="https://img.shields.io/badge/Bubble%20Tea-v2-FF5F87?logo=gnubash&logoColor=white" alt="Bubble Tea v2" />
+  <img src="https://img.shields.io/badge/Lip%20Gloss-v2-F25D94" alt="Lip Gloss v2" />
+  <img src="https://img.shields.io/badge/Glamour-v2-7D56F4" alt="Glamour v2" />
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?logo=linux&logoColor=black" alt="Linux" />
+  <img src="https://img.shields.io/badge/Sandbox-bwrap%20%7C%20Landlock-2EA44F?logo=linux&logoColor=white" alt="Sandbox: bwrap | Landlock" />
+  <img src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white" alt="Docker" />
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="License: MIT" />
 </p>
 
 <p align="center">
