@@ -15,6 +15,7 @@ func clearConfigEnv(t *testing.T) {
 	t.Setenv("AGENT_MAX_STEPS", "")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "")
 	t.Setenv("AGENT_SANDBOX", "")
+	t.Setenv("AGENT_TRACE_DIR", "")
 }
 
 func TestLoadMissingAPIKey(t *testing.T) {
@@ -84,6 +85,7 @@ func TestLoadCustomValues(t *testing.T) {
 	t.Setenv("AGENT_MAX_STEPS", "7")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "32000")
 	t.Setenv("AGENT_SANDBOX", "landlock")
+	t.Setenv("AGENT_TRACE_DIR", "/tmp/traces")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
 	cfg, err := Load(missingFile)
@@ -107,6 +109,9 @@ func TestLoadCustomValues(t *testing.T) {
 	}
 	if cfg.Sandbox != "landlock" {
 		t.Fatalf("Sandbox = %q, want landlock", cfg.Sandbox)
+	}
+	if cfg.TraceDir != "/tmp/traces" {
+		t.Fatalf("TraceDir = %q, want /tmp/traces", cfg.TraceDir)
 	}
 }
 
