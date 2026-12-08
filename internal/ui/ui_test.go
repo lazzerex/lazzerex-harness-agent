@@ -23,36 +23,6 @@ func TestFormatUnifiedDiffShowsLineNumbersAndColor(t *testing.T) {
 	}
 }
 
-func TestRenderMarkdownHandlesHeadingsBulletsInlineAndCodeBlocks(t *testing.T) {
-	src := strings.Join([]string{
-		"## Summary",
-		"- Run `go test` with **care**",
-		"```go",
-		"fmt.Println(\"**not bold**\")",
-		"```",
-	}, "\n")
-
-	rendered := RenderMarkdown(src, Theme{Color: true})
-	if !strings.Contains(rendered, ansiCyan+"Summary") {
-		t.Fatalf("expected cyan heading:\n%q", rendered)
-	}
-	if !strings.Contains(rendered, "• ") {
-		t.Fatalf("expected bullet symbol:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, ansiCyan+"go test"+ansiReset) {
-		t.Fatalf("expected styled inline code:\n%q", rendered)
-	}
-	if !strings.Contains(rendered, ansiBold+"care"+ansiReset) {
-		t.Fatalf("expected styled bold:\n%q", rendered)
-	}
-	if !strings.Contains(rendered, `fmt.Println("**not bold**")`) {
-		t.Fatalf("code block content must remain verbatim:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "╭─ ") || !strings.Contains(rendered, "╰─") {
-		t.Fatalf("expected framed code block:\n%s", rendered)
-	}
-}
-
 func TestRenderBoxAlignsWithANSICodes(t *testing.T) {
 	theme := Theme{Color: true}
 	box := RenderBox("Demo", []string{theme.Cyan("hello"), "world"}, theme.Cyan, theme)
@@ -92,9 +62,11 @@ func TestSanitizeTerminalBlocksEscapeInjection(t *testing.T) {
 		t.Fatalf("diff leaked raw control chars: %q", diff)
 	}
 
-	md := RenderMarkdown("hello \x1b[2Jworld", Theme{Color: false})
-	if strings.ContainsRune(md, '\x1b') {
-		t.Fatalf("markdown leaked raw ESC: %q", md)
+	var bannerBuf bytes.Buffer
+	RenderBanner(&bannerBuf, Theme{Color: false}, "model-a", "/tmp/\x1b[31mwork", "bwrap", 10)
+	RenderPrompt(&bannerBuf, Theme{Color: false}, "model-a", "/tmp/\x1b[31mwork", "ask", 0, 0, false)
+	if strings.ContainsRune(bannerBuf.String(), '\x1b') {
+		t.Fatalf("banner or prompt leaked raw ESC from workdir: %q", bannerBuf.String())
 	}
 }
 
@@ -302,29 +274,6 @@ func BenchmarkFormatUnifiedDiff200Lines(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		_ = FormatUnifiedDiff(oldText, newText, theme)
-	}
-}
-
-func BenchmarkRenderMarkdown(b *testing.B) {
-	reply := strings.Join([]string{
-		"## Summary",
-		"",
-		"Updated `main.go` and **verified** all checks:",
-		"- Added `os.OpenRoot` confinement in `sandbox.go`",
-		"- Added `edit_file` with **unified diff** preview",
-		"",
-		"```go",
-		"func main() {",
-		"    fmt.Println(\"hello\")",
-		"}",
-		"```",
-	}, "\n")
-	theme := Theme{Color: true}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_ = RenderMarkdown(reply, theme)
 	}
 }
 
