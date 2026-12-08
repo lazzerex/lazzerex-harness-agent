@@ -144,7 +144,7 @@ func TestAgentMultiStepFlowWithApprovedWrite(t *testing.T) {
 		t.Fatalf("README.md = (%q, %v), want # Demo\\n", string(data), err)
 	}
 	logged := out.String()
-	for _, want := range []string{`● list_dir "."`, `● read_file "main.py"`, `Proposal: write_file "README.md"`, `✔ write_file "README.md"`, `Agent: Created README.md.`} {
+	for _, want := range []string{`● list_dir "."`, `● read_file "main.py"`, `Proposal: write_file "README.md"`, `✔ write_file "README.md"`, `● Created README.md.`} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("output missing %q:\n%s", want, logged)
 		}
@@ -330,7 +330,7 @@ func TestAgentAPIErrorDoesNotExitAndRedactsKey(t *testing.T) {
 	if strings.Contains(logged, secret) {
 		t.Fatalf("API key leaked in terminal output:\n%s", logged)
 	}
-	if !strings.Contains(logged, "Error:") || !strings.Contains(logged, "Agent: Recovered without leaking [REDACTED]") {
+	if !strings.Contains(logged, "Error:") || !strings.Contains(logged, "● Recovered without leaking [REDACTED]") {
 		t.Fatalf("expected recovery after API error:\n%s", logged)
 	}
 }
@@ -391,13 +391,32 @@ func TestAgentStreamingDeltasSplitSecretAndMidStreamCancel(t *testing.T) {
 		t.Fatalf("raw ANSI escape leaked in stream output:\n%s", logged)
 	}
 	for _, want := range []string{
-		"Agent: Hello token [REDACTED] \\x1b[31mred\\x1b[0m\n",
-		"Agent: Partial text \nCancelled.\n",
-		"Agent: (empty response)\n",
+		"● Hello token [REDACTED] \\x1b[31mred\\x1b[0m\n",
+		"● Partial text \nCancelled.\n",
+		"● (empty response)\n",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("output missing %q:\n%q", want, logged)
 		}
+	}
+}
+
+func TestStreamPrinterWordWrapAndHyphenatedForcedBreak(t *testing.T) {
+	var buf bytes.Buffer
+	p := &streamPrinter{
+		out:      &buf,
+		maxWidth: 12,
+	}
+	input := "see project superlongwordname ok"
+	for _, r := range input {
+		p.Write(string(r))
+	}
+	p.Flush()
+	p.FinishLine()
+
+	want := "● see\nproject\nsuperlongwo-\nrdname ok\n"
+	if buf.String() != want {
+		t.Fatalf("stream wrap = %q, want %q", buf.String(), want)
 	}
 }
 
@@ -491,7 +510,7 @@ func TestAgentCancelledTurnPrintsCancelledAndRecovers(t *testing.T) {
 		t.Fatalf("RunChatLoop: %v", err)
 	}
 	logged := out.String()
-	if !strings.Contains(logged, "Cancelled.") || !strings.Contains(logged, "Agent: Back online.") {
+	if !strings.Contains(logged, "Cancelled.") || !strings.Contains(logged, "● Back online.") {
 		t.Fatalf("expected cancellation and recovery:\n%s", logged)
 	}
 }
@@ -809,7 +828,7 @@ func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
 		"Usage: /model [1-4|name|next]",
 		"invalid model name",
 		"Model rotated: model-b -> model-c",
-		"Agent: Handled after rotation.",
+		"● Handled after rotation.",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("output missing %q:\n%s", want, logged)
@@ -819,7 +838,7 @@ func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
 		t.Fatalf("active model = %q, want model-c", ag.ActiveModel())
 	}
 	rotIdx := strings.Index(logged, "Model rotated: model-b -> model-c")
-	agentIdx := strings.Index(logged, "Agent: Handled after rotation.")
+	agentIdx := strings.Index(logged, "● Handled after rotation.")
 	if rotIdx < 0 || agentIdx < 0 || rotIdx > agentIdx {
 		t.Fatalf("expected rotation notice before streamed Agent reply:\n%s", logged)
 	}
@@ -899,7 +918,7 @@ func TestSessionsAndResumeRoundTripWithRedaction(t *testing.T) {
 	for _, want := range []string{
 		"invalid session ID",
 		"Resumed session sess-alpha (2 messages).",
-		"Agent: Continued cleanly.",
+		"● Continued cleanly.",
 	} {
 		if !strings.Contains(logged2, want) {
 			t.Fatalf("output missing %q:\n%s", want, logged2)
