@@ -175,3 +175,61 @@ func pendingSecretPrefixLen(s, secret string) int {
 	}
 	return 0
 }
+
+type streamRedactor struct {
+	secret  string
+	onFirst func()
+	onChunk func(string)
+	buf     string
+	started bool
+}
+
+func (r *streamRedactor) Write(delta string) {
+	if delta == "" {
+		return
+	}
+	r.buf += delta
+	if r.secret != "" {
+		r.buf = llm.RedactText(r.buf, r.secret)
+	}
+	hold := pendingSecretPrefixLen(r.buf, r.secret)
+	if hold == 0 && strings.HasSuffix(r.buf, "\r") {
+		hold = 1
+	}
+	readyLen := len(r.buf) - hold
+	if readyLen <= 0 {
+		return
+	}
+	ready := r.buf[:readyLen]
+	r.buf = r.buf[readyLen:]
+	r.emit(ready)
+}
+
+func (r *streamRedactor) Flush() {
+	if r.buf == "" {
+		return
+	}
+	rem := r.buf
+	r.buf = ""
+	if r.secret != "" {
+		rem = llm.RedactText(rem, r.secret)
+	}
+	r.emit(rem)
+}
+
+func (r *streamRedactor) emit(text string) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if !r.started {
+		text = strings.TrimLeft(text, " \t\r\n")
+		if text == "" {
+			return
+		}
+		if r.onFirst != nil {
+			r.onFirst()
+		}
+		r.started = true
+	}
+	if r.onChunk != nil {
+		r.onChunk(text)
+	}
+}
