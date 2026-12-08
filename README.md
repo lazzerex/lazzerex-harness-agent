@@ -24,33 +24,35 @@
 
 ---
 
-`lazzerex-harness-agent` is a terminal coding agent written in Go against the
-official Gemini SDK (`google.golang.org/genai`). It exists to make the mechanics
-of a coding-agent harness visible and small enough to read in one sitting: the
-turn loop, function calling, workspace confinement, diff previews, and approval
-gates.
+`lazzerex-harness-agent` is a terminal coding agent written in Go against a
+provider-agnostic `internal/llm` layer backed by the official Gemini SDK
+(`google.golang.org/genai`). It exists to make the mechanics of a coding-agent
+harness visible and small enough to read in one sitting: the turn loop, live
+token streaming, function calling, workspace confinement, Linux command
+sandboxing, diff previews, approval gates, JSONL session traces, and an
+automated evaluation harness.
 
 Everything runs sequentially with a single working directory (`./workspace` by
 default). Read-only inspection tools run automatically; any tool that modifies
-files or runs a shell command prints a framed proposal and waits for `y/n`
+files or runs a shell command prints a framed proposal and waits for
 confirmation before executing.
 
 ## Architecture
 
 ```text
-User prompt (interactive TTY with / autocomplete)
-  -> Agent turn loop (bounded by AGENT_MAX_STEPS)
-       -> Gemini API (429 / 503 backoff retry, Ctrl+C cancels turn)
-       -> no tool calls -> render terminal Markdown reply
+User prompt (interactive TTY with / autocomplete and history)
+  -> Agent turn loop (bounded by AGENT_MAX_STEPS, auto-pruned context budget)
+       -> llm.Provider streaming call (Gemini pool rotation + 429/503 retries, Ctrl+C cancels)
+       -> text deltas -> stream sanitized tokens live to terminal
        -> tool calls:
-            auto tools (list_dir, read_file, search_files)
-              -> execute inside os.OpenRoot confinement
-            side-effect tools (write_file, edit_file, run_command)
-              -> print framed diff / command proposal
-              -> prompt Allow? [y/N]
+            auto tools (list_dir, read_file, glob_files, search_files, read_output)
+              -> execute inside os.OpenRoot confinement (large outputs shunted by ID)
+            mutating tools (write_file, edit_file, run_command; blocked in /mode plan)
+              -> print framed diff / sandboxed command proposal
+              -> prompt Allow? [y/N] (or [y/N/a] for non-risky commands)
               -> denied -> return denial text to model
-              -> approved -> verify file snapshot, execute, return plain text
-       -> append tool responses to in-memory history and repeat
+              -> approved -> checkpoint / verify snapshot, execute, return plain text
+       -> record redacted JSONL trace events and repeat
 ```
 
 Tool errors do not crash the process. They are returned to the model as plain
@@ -59,29 +61,48 @@ Tool errors do not crash the process. They are returned to the model as plain
 ## Repository layout
 
 ```text
-main.go                  CLI entrypoint: config, client, banner, chat loop
+main.go                  CLI entrypoint: sandbox helper, config, provider, tracer, chat loop
 internal/
   agent/
-    agent.go             turn loop, tool dispatch, /compact, token estimate
+    agent.go             turn loop, /compact, token accounting, trace hooks
+    stream.go            live sanitized stream printer with split-secret holdback
     cli.go               interactive session loop and slash commands
+    context.go           real usage tracking, stale tool-output pruning, workspace context
+    dispatch.go          tool dispatch, approval gates, output shunting, trace logging
+    policy.go            ask/plan permission modes and session command allow-rules
+    checkpoints.go       in-memory pre-edit file snapshots for /undo
   config/
     config.go            env loading and allowlisted .env parser
   llm/
-    client.go            Gemini SDK wrapper, 429/503 retries, secret redaction
+    types.go             provider-neutral message/tool/stream types, model pool, redaction
+    client.go            Gemini SDK adapter, GenerateContentStream, 429/503 pool rotation
+    convert.go           provider-neutral to/from Gemini SDK message and schema translation
   sandbox/
     sandbox.go           path validation, symlink checks, os.OpenRoot confinement
+    exec_linux.go        Bubblewrap (bwrap) and pure-Go Landlock LSM command sandboxing
   tools/
-    files.go             list_dir, read_file, atomic write_file, edit_file, snapshots
-    search.go            bounded recursive search_files and /tree summary
-    command.go           sh -c runner, 30s process-group timeout, env scrubbing
-    schemas.go           Gemini function declarations for the 6 tools
+    files.go             list_dir, sliced line-numbered read_file, atomic write_file, snapshots
+    edit.go              exact single-match edit_file with snapshot verification
+    search.go            glob_files, bounded recursive search_files, and /tree summary
+    command.go           sandboxed sh -c runner, 30s process-group timeout, env scrubbing
+    shunt.go             in-memory large output store and read_output slicer
+    schemas.go           provider-neutral llm.ToolDef declarations and read-only filter
+  trace/
+    trace.go             0o600 redacted JSONL session recorder and security validators
+    store.go             validated session loader and lightweight session list scanner
   ui/
     theme.go             TTY-aware ANSI theme, Unicode boxes, terminal sanitization
     diff.go              bounded LCS line-numbered unified diff
-    markdown.go          terminal Markdown renderer for replies
     spinner.go           Braille thinking/command spinner on TTY
-    approval.go          y/n prompt defaulting to N
+    approval.go          y/n and y/n/a prompts defaulting to N
+    picker.go            interactive raw-TTY arrow-key model selector
     prompt.go            raw-TTY line editor with live / suggestions and history
+eval/
+  suite.go               isolated temp-dir evaluation runner and scorecard formatter
+  tasks.go               6 benchmark and safety fixture tasks with offline mock providers
+  eval_test.go           offline CI eval test and opt-in live Gemini eval test
+Makefile                 build, test, race, bench, fmt, vet, check, run targets
+Dockerfile               multi-stage Debian container for non-Linux hosts
 .env.example             placeholder configuration template
 ```
 
@@ -90,30 +111,34 @@ internal/
 | Tool | Approval | Scope and limits |
 |---|---|---|
 | `list_dir` | auto | One level deep, marks directories with `/`, hides `.git` and `.env*`, max 200 entries |
-| `read_file` | auto | Regular text files only, max 100 KB, rejects binary files (NUL byte) and FIFOs |
-| `search_files` | auto | Case-insensitive recursive substring search, skips symlinks/binary/forbidden files, max 100 matches / 16 KB |
-| `write_file` | ask `y/n` | Atomic temp-file rename inside `os.Root`; previews 40 lines for new files or line-numbered diff for overwrites |
-| `edit_file` | ask `y/n` | Exact single-match search-and-replace with line-numbered diff preview and atomic write |
-| `run_command` | ask `y/n` | Runs via `sh -c` in `AGENT_WORKDIR`, 30s process-group timeout, merged stdout/stderr capped at 10 KB |
+| `read_file` | auto | Line-numbered regular text files (`start_line`/`end_line` slicing, default cap 400 lines / 100 KB), rejects binary files and FIFOs |
+| `glob_files` | auto | Recursive glob matching (`*`, `?`, `**`) inside `os.Root`, skips symlinks, `.git`, and `.env*`, max 200 paths |
+| `search_files` | auto | Case-insensitive recursive substring search, skips symlinks/binary/forbidden files, max 100 matches / 16 KB (shunts large output) |
+| `read_output` | auto | Reads line-numbered slices from previously shunted large tool output by ID (`out-1`) |
+| `write_file` | ask `y/n` | Atomic temp-file rename inside `os.Root` with `/undo` checkpoint; blocked in `/mode plan` |
+| `edit_file` | ask `y/n` | Exact single-match search-and-replace with diff preview, snapshot check, and `/undo` checkpoint; blocked in `/mode plan` |
+| `run_command` | ask `y/n/a` | Runs via `sh -c` in `AGENT_WORKDIR` inside `bwrap`/Landlock sandbox, 30s timeout, `a` allows exact non-risky command for session; blocked in `/mode plan` |
 
 ## Commands
 
 | Command | Action |
 |---|---|
 | `/help` | Show commands and tools |
-| `/status` | Show active model, mode, sandbox backend, workdir, turns, tool calls, and token usage |
+| `/status` | Show active model, mode, sandbox backend, workdir, turns, tool calls, token usage, and session ID |
 | `/mode [ask\|plan]` | Switch between interactive approval mode (`ask`) and read-only planning mode (`plan`) |
 | `/model [#\|name\|next]` | Open interactive arrow-key model picker on TTY, or switch by number/name/next |
-| `/compact` | Ask Gemini to summarize in-memory history to free context |
+| `/compact` | Ask Gemini to summarize conversation history to free context |
+| `/sessions` | List recent recorded JSONL sessions with message counts and prompt previews |
+| `/resume <id>` | Reload conversation history and session counters from a recorded JSONL trace |
 | `/undo` | Revert the last approved file write or edit |
 | `/tree` | Show a bounded directory tree of `AGENT_WORKDIR` (depth 3, max 100 entries) |
-| `/clear`, `/reset` | Clear in-memory conversation history and counters |
+| `/clear`, `/reset` | Clear conversation history and counters |
 | `/exit`, `/quit` | Exit |
 
 In an interactive terminal, typing `/` opens live command suggestions (`Tab` or
 `Right` completes, `Up`/`Down` selects or navigates prompt history). Pressing
-`Ctrl+C` while a request or command is running cancels the current turn without
-exiting the CLI.
+`Ctrl+C` while a response is streaming or a command is running cancels the
+current turn cleanly without exiting the CLI.
 
 ## Running
 
@@ -144,7 +169,7 @@ export GEMINI_MODELS="your-first-model,your-fallback-model"
 Start the CLI:
 
 ```bash
-go run .
+make run
 ```
 
 On non-Linux hosts (macOS / Windows), run with Docker:
@@ -182,6 +207,7 @@ Expected startup output:
 | `AGENT_MAX_STEPS` | no | `15` | Max agent loop iterations per request |
 | `AGENT_MAX_CONTEXT_TOKENS` | no | `64000` | Prompt token budget before auto-pruning stale tool outputs |
 | `AGENT_SANDBOX` | no | `auto` | Linux command sandbox backend (`auto`, `bwrap`, `landlock`, or `off`) |
+| `AGENT_TRACE_DIR` | no | `~/.local/state/lazzerex-harness/sessions` | Directory for `0o600` JSONL session traces (set to `off` to disable) |
 | `NO_COLOR` | no | unset | Set to any non-empty value to disable ANSI colors |
 
 The startup `.env` loader accepts regular files up to 64 KB (rejecting symlinks),
@@ -203,22 +229,38 @@ allowlist (max 128 chars, no `..`).
 - **Proposal integrity.** `write_file` and `edit_file` record a snapshot of the
   target file when rendering the diff and refuse to write if the file changed
   while waiting for approval. Writes use temp-file creation and atomic rename.
-- **Terminal and secret handling.** Untrusted strings in proposals, diffs,
-  replies, and errors have control characters (`ESC`, `CR`, C0/C1) escaped before
-  printing. `run_command` strips sensitive environment variables (`*_KEY`,
-  `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL*`, `DATABASE_URL`) before
-  spawning the shell, and `GEMINI_API_KEY` is redacted from errors and output.
+- **Terminal, secret, and trace handling.** Untrusted strings in proposals,
+  diffs, streamed replies, and errors have control characters (`ESC`, `CR`,
+  C0/C1) escaped before printing. `run_command` strips sensitive environment
+  variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL*`,
+  `DATABASE_URL`) before spawning the shell. `GEMINI_API_KEY` is redacted from
+  errors, streamed output (including across chunk boundaries), and JSONL trace
+  files. Session trace directories are created `0o700`, files `0o600` inside
+  `os.OpenRoot`, and `/resume <id>` enforces a strict `[A-Za-z0-9-]` allowlist.
 - **Free-tier privacy.** On the Gemini API free tier, Google may review prompts
   and responses and use them to improve its products. Do not send private data
   or real secrets on the free tier.
 
 ## Testing
 
+Run formatting, vet, build, and race-enabled unit tests (including the offline
+evaluation suite):
+
 ```bash
-go build ./...
-go vet ./...
-go test -race ./...
-gofmt -l .
+make check
+```
+
+Run the evaluation scorecard offline (deterministic mock providers, no network):
+
+```bash
+go test -v -count=1 ./eval/...
+```
+
+Run the opt-in live evaluation scorecard against your configured `.env` Gemini
+model pool:
+
+```bash
+LAZZEREX_LIVE_EVAL=1 go test -v -count=1 -timeout=5m -run TestLiveEvalSuite ./eval/...
 ```
 
 ## Benchmarks
@@ -226,19 +268,19 @@ gofmt -l .
 Run the offline harness benchmarks (3 passes with allocation stats):
 
 ```bash
-go test -bench=. -benchmem -count=3 -run=^$ ./...
+make bench
 ```
 
-Measured on `2026-12-07` (`linux/amd64`, Go `1.27.0`, Intel Core i5-7200U @ 2.50GHz, 2 cores).
+Measured on `2026-12-09` (`linux/amd64`, Go `1.27.0`, Intel Core i5-7200U @ 2.50GHz, 2 cores).
 Numbers measure local harness overhead only and exclude Gemini API network latency:
 
 | Benchmark | Workload | Median | 3-run range | Memory | Allocs |
 |---|---|---:|---:|---:|---:|
-| `BenchmarkMatchSlashCommands` | `/` prefix match + ghost suffix | 268 ns/op | 250-272 ns | 48 B/op | 1 |
-| `BenchmarkRenderMarkdown` | Headings, bullets, inline code, fenced block | 8.9 us/op | 8.2-9.2 us | 4.5 KB/op | 40 |
-| `BenchmarkResolvePath` | Nested relative path + symlink check | 33.3 us/op | 31.8-41.0 us | 3.3 KB/op | 39 |
-| `BenchmarkReadFile10KB` | 10 KB file read via `os.OpenRoot` + binary check | 117.2 us/op | 112.6-122.5 us | 39.9 KB/op | 67 |
-| `BenchmarkAgentTurnMockedTools` | Full turn (`list_dir` + `read_file` + reply, mocked LLM) | 255.7 us/op | 255.0-525.7 us | 25.9 KB/op | 245 |
-| `BenchmarkFormatUnifiedDiff200Lines` | 200-line LCS numbered diff (3 edits) | 320.6 us/op | 312.6-334.3 us | 209 KB/op | 266 |
-| `BenchmarkWriteFileAtomic10KB` | 10 KB atomic temp-file + `Rename` via `os.OpenRoot` | 450.1 us/op | 386.0-479.6 us | 4.4 KB/op | 64 |
-| `BenchmarkSearchFiles50Files` | Recursive search across 50 files (~150 KB total) | 4.31 ms/op | 3.90-4.43 ms | 644 KB/op | 1,837 |
+| `BenchmarkMatchSlashCommands` | `/` prefix match + ghost suffix | 292 ns/op | 289-295 ns | 48 B/op | 1 |
+| `BenchmarkTraceRecord` | Redacted JSONL trace event append | 6.69 us/op | 6.14-6.81 us | 1.0 KB/op | 7 |
+| `BenchmarkResolvePath` | Nested relative path + symlink check | 27.7 us/op | 24.7-29.8 us | 3.3 KB/op | 40 |
+| `BenchmarkReadFile10KB` | 10 KB file read via `os.OpenRoot` + binary check | 68.9 us/op | 68.8-69.6 us | 38.1 KB/op | 55 |
+| `BenchmarkAgentTurnMockedTools` | Full streamed turn (`list_dir` + `read_file` + reply, mocked provider) | 356.8 us/op | 344.8-366.1 us | 35.2 KB/op | 341 |
+| `BenchmarkWriteFileAtomic10KB` | 10 KB atomic temp-file + `Rename` via `os.OpenRoot` | 460.3 us/op | 445.5-580.9 us | 3.4 KB/op | 52 |
+| `BenchmarkFormatUnifiedDiff200Lines` | 200-line LCS numbered diff (3 edits) | 518.2 us/op | 517.2-530.0 us | 245 KB/op | 1,068 |
+| `BenchmarkSearchFiles50Files` | Recursive search across 50 files (~150 KB total) | 2.79 ms/op | 2.74-2.82 ms | 629 KB/op | 1,826 |
