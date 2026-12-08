@@ -114,7 +114,7 @@ func (a *Agent) notifyModelRotation(prevModel string) {
 	}
 	a.Model = curModel
 	if a.Out != nil {
-		fmt.Fprintf(a.Out, "%s\n", a.Theme.Yellow(fmt.Sprintf("Model rotated: %s -> %s", prevModel, curModel)))
+		fmt.Fprintf(a.Out, "  %s\n", a.Theme.Yellow(fmt.Sprintf("Model rotated: %s -> %s", prevModel, curModel)))
 	}
 }
 
@@ -187,10 +187,15 @@ func (a *Agent) streamStep(ctx context.Context, req llm.GenerateRequest) (*llm.R
 	}
 
 	sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
+	wrapWidth := 0
+	if ui.IsTerminalOutput(a.Out) {
+		wrapWidth = ui.TerminalWidth(a.Out)
+	}
 	printer := &streamPrinter{
-		out:    a.Out,
-		theme:  a.Theme,
-		secret: a.APIKey,
+		out:      a.Out,
+		theme:    a.Theme,
+		secret:   a.APIKey,
+		maxWidth: wrapWidth,
 		onFirst: func() {
 			sp.Stop()
 			notifyOnce()
@@ -283,9 +288,9 @@ func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string
 			if !streamed {
 				reply := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
 				if reply == "" {
-					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), a.Theme.Dim("(empty response)"))
+					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Green("●"), a.Theme.Dim("(empty response)"))
 				} else {
-					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), ui.SanitizeTerminal(reply))
+					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Green("●"), ui.SanitizeTerminal(reply))
 				}
 			}
 			a.recordCommittedMessages(workHistory[len(history):])
