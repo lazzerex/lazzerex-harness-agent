@@ -15,7 +15,6 @@ import (
 	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
-	"google.golang.org/genai"
 )
 
 const (
@@ -32,13 +31,8 @@ const (
 	inlineShuntLimit = 6 * 1024
 )
 
-type GenerateFunc func(ctx context.Context, history []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
-
 type Agent struct {
-	Generate         GenerateFunc
-	GetModel         func() string
-	SetModel         func(string)
-	GetModels        func() []string
+	Provider         llm.Provider
 	Model            string
 	Workdir          string
 	MaxSteps         int
@@ -59,22 +53,24 @@ type Agent struct {
 }
 
 func (a *Agent) ActiveModel() string {
-	if a.GetModel != nil {
-		return a.GetModel()
+	if a.Provider != nil {
+		if m := a.Provider.Model(); m != "" {
+			return m
+		}
 	}
 	return a.Model
 }
 
 func (a *Agent) UpdateModel(model string) {
 	a.Model = model
-	if a.SetModel != nil {
-		a.SetModel(model)
+	if a.Provider != nil {
+		a.Provider.SetModel(model)
 	}
 }
 
 func (a *Agent) AvailableModels() []string {
-	if a.GetModels != nil {
-		if models := a.GetModels(); len(models) > 0 {
+	if a.Provider != nil {
+		if models := a.Provider.Models(); len(models) > 0 {
 			return models
 		}
 	}
@@ -95,7 +91,7 @@ func (a *Agent) notifyModelRotation(prevModel string) {
 	}
 }
 
-func (a *Agent) CurrentContextTokens(history []*genai.Content) (int, bool) {
+func (a *Agent) CurrentContextTokens(history []llm.Message) (int, bool) {
 	if len(history) == 0 {
 		return 0, a.Usage.HasRealUsage
 	}
@@ -118,7 +114,7 @@ func (a *Agent) ensureWorkspaceContext() string {
 	return a.workspaceContext
 }
 
-func (a *Agent) generateConfig() *genai.GenerateContentConfig {
+func (a *Agent) buildGenerateRequest(messages []llm.Message) llm.GenerateRequest {
 	prompt := systemPrompt
 	if ctxBlock := a.ensureWorkspaceContext(); ctxBlock != "" {
 		prompt += "\n\n" + ctxBlock
@@ -128,18 +124,18 @@ func (a *Agent) generateConfig() *genai.GenerateContentConfig {
 		prompt += "\n\n" + planModePrompt
 		toolDefs = tools.ReadOnlyDefinitions()
 	}
-	return &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText(prompt, genai.RoleUser),
-		Tools:             toolDefs,
+	return llm.GenerateRequest{
+		SystemPrompt: prompt,
+		Messages:     messages,
+		Tools:        toolDefs,
 	}
 }
 
-func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input string) []*genai.Content {
+func (a *Agent) RunTurn(ctx context.Context, history []llm.Message, input string) []llm.Message {
 	turnCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
 
-	workHistory := append(slices.Clone(history), genai.NewContentFromText(input, genai.RoleUser))
-	genConfig := a.generateConfig()
+	workHistory := append(slices.Clone(history), llm.NewTextMessage(llm.RoleUser, input))
 
 	for step := 0; step < a.MaxSteps; step++ {
 		if a.MaxContextTokens > 0 {
@@ -155,13 +151,37 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 			}
 		}
 
+		req := a.buildGenerateRequest(workHistory)
 		prevModel := a.ActiveModel()
-		sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
-		resp, err := a.Generate(turnCtx, workHistory, genConfig)
-		sp.Stop()
-		a.notifyModelRotation(prevModel)
+		rotationNotified := false
+		notifyOnce := func() {
+			if rotationNotified {
+				return
+			}
+			rotationNotified = true
+			a.notifyModelRotation(prevModel)
+		}
 
+		sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
+		printer := &streamPrinter{
+			out:    a.Out,
+			theme:  a.Theme,
+			secret: a.APIKey,
+			onFirst: func() {
+				sp.Stop()
+				notifyOnce()
+			},
+		}
+
+		resp, err := a.Provider.GenerateStream(turnCtx, req, func(ev llm.StreamEvent) {
+			if ev.TextDelta != "" {
+				printer.Write(ev.TextDelta)
+			}
+		})
+		sp.Stop()
 		if err != nil {
+			printer.FinishLine()
+			notifyOnce()
 			if errors.Is(err, context.Canceled) {
 				fmt.Fprintln(a.Out, a.Theme.Yellow("Cancelled."))
 				return history
@@ -170,31 +190,32 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 			fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Red("Error:")), safeErr)
 			return history
 		}
+		printer.Flush()
+		printer.FinishLine()
+		notifyOnce()
 
-		a.Usage.Record(llm.ExtractUsage(resp))
-
-		if modelContent := llm.ResponseContent(resp); modelContent != nil {
-			workHistory = append(workHistory, modelContent)
+		if resp != nil {
+			a.Usage.Record(resp.Usage)
+			if len(resp.Message.Parts) > 0 {
+				workHistory = append(workHistory, resp.Message)
+			}
 		}
 
-		calls := resp.FunctionCalls()
+		calls := resp.ToolCalls()
 		if len(calls) == 0 {
 			a.Turns++
-			reply := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
-			if reply == "" {
-				fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), a.Theme.Dim("(empty response)"))
-			} else {
-				rendered := ui.RenderMarkdown(reply, a.Theme)
-				if strings.Contains(rendered, "\n") {
-					fmt.Fprintf(a.Out, "%s\n%s\n", a.Theme.Bold(a.Theme.Green("Agent:")), rendered)
+			if !printer.started {
+				reply := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
+				if reply == "" {
+					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), a.Theme.Dim("(empty response)"))
 				} else {
-					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), rendered)
+					fmt.Fprintf(a.Out, "%s %s\n", a.Theme.Bold(a.Theme.Green("Agent:")), ui.SanitizeTerminal(reply))
 				}
 			}
 			return workHistory
 		}
 
-		responseParts := make([]*genai.Part, 0, len(calls))
+		responseParts := make([]llm.Part, 0, len(calls))
 		for _, call := range calls {
 			a.ToolCalls++
 			result := a.handleToolCall(turnCtx, call)
@@ -203,31 +224,34 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 				return history
 			}
 			result = llm.RedactText(result, a.APIKey)
-			responseParts = append(responseParts, &genai.Part{
-				FunctionResponse: &genai.FunctionResponse{
-					ID:       call.ID,
-					Name:     call.Name,
-					Response: map[string]any{"output": result},
+			responseParts = append(responseParts, llm.Part{
+				ToolResult: &llm.ToolResult{
+					ID:     call.ID,
+					Name:   call.Name,
+					Output: result,
 				},
 			})
 		}
-		workHistory = append(workHistory, genai.NewContentFromParts(responseParts, genai.RoleUser))
+		workHistory = append(workHistory, llm.Message{
+			Role:  llm.RoleUser,
+			Parts: responseParts,
+		})
 	}
 
 	a.Turns++
 	fmt.Fprintln(a.Out, a.Theme.Yellow("stopped: step limit reached"))
-	workHistory = append(workHistory, genai.NewContentFromText("stopped: step limit reached", genai.RoleModel))
+	workHistory = append(workHistory, llm.NewTextMessage(llm.RoleModel, "stopped: step limit reached"))
 	return workHistory
 }
 
-func (a *Agent) CompactHistory(ctx context.Context, history []*genai.Content) ([]*genai.Content, error) {
+func (a *Agent) CompactHistory(ctx context.Context, history []llm.Message) ([]llm.Message, error) {
 	compactCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
 
-	reqHistory := append(slices.Clone(history), genai.NewContentFromText(compactPrompt, genai.RoleUser))
+	reqHistory := append(slices.Clone(history), llm.NewTextMessage(llm.RoleUser, compactPrompt))
 	prevModel := a.ActiveModel()
 	sp := ui.StartSpinner(a.Out, a.Theme, "Compacting...")
-	resp, err := a.Generate(compactCtx, reqHistory, nil)
+	resp, err := a.Provider.Generate(compactCtx, llm.GenerateRequest{Messages: reqHistory})
 	sp.Stop()
 	a.notifyModelRotation(prevModel)
 	if err != nil {
@@ -236,43 +260,121 @@ func (a *Agent) CompactHistory(ctx context.Context, history []*genai.Content) ([
 		}
 		return history, llm.RedactSecret(err, a.APIKey)
 	}
-	a.Usage.Record(llm.ExtractUsage(resp))
+	a.Usage.Record(resp.Usage)
 	summary := strings.TrimSpace(llm.RedactText(resp.Text(), a.APIKey))
 	if summary == "" {
 		return history, fmt.Errorf("empty compaction summary")
 	}
-	compacted := []*genai.Content{
-		genai.NewContentFromText("Previous conversation summary:", genai.RoleUser),
-		genai.NewContentFromText(summary, genai.RoleModel),
+	compacted := []llm.Message{
+		llm.NewTextMessage(llm.RoleUser, "Previous conversation summary:"),
+		llm.NewTextMessage(llm.RoleModel, summary),
 	}
 	a.Usage.LastPromptTokens = EstimateHistoryTokens(compacted)
 	return compacted, nil
 }
 
-func EstimateHistoryTokens(history []*genai.Content) int {
+func EstimateHistoryTokens(history []llm.Message) int {
 	chars := 0
 	for _, msg := range history {
-		if msg == nil {
-			continue
-		}
 		for _, part := range msg.Parts {
-			if part == nil {
-				continue
-			}
 			chars += len(part.Text)
-			if part.FunctionCall != nil {
-				chars += len(part.FunctionCall.Name)
-				for k, v := range part.FunctionCall.Args {
+			if part.ToolCall != nil {
+				chars += len(part.ToolCall.Name)
+				for k, v := range part.ToolCall.Args {
 					chars += len(k) + len(fmt.Sprint(v))
 				}
 			}
-			if part.FunctionResponse != nil {
-				chars += len(part.FunctionResponse.Name)
-				for k, v := range part.FunctionResponse.Response {
-					chars += len(k) + len(fmt.Sprint(v))
-				}
+			if part.ToolResult != nil {
+				chars += len(part.ToolResult.Name) + len(part.ToolResult.Output)
 			}
 		}
 	}
 	return chars / 4
+}
+
+type streamPrinter struct {
+	out      io.Writer
+	theme    ui.Theme
+	secret   string
+	onFirst  func()
+	buf      string
+	started  bool
+	lastByte byte
+}
+
+func (p *streamPrinter) Write(delta string) {
+	if delta == "" {
+		return
+	}
+	p.buf += delta
+	if p.secret != "" {
+		p.buf = llm.RedactText(p.buf, p.secret)
+	}
+	hold := pendingSecretPrefixLen(p.buf, p.secret)
+	if hold == 0 && strings.HasSuffix(p.buf, "\r") {
+		hold = 1
+	}
+	readyLen := len(p.buf) - hold
+	if readyLen <= 0 {
+		return
+	}
+	ready := p.buf[:readyLen]
+	p.buf = p.buf[readyLen:]
+	p.emit(ready)
+}
+
+func (p *streamPrinter) Flush() {
+	if p.buf == "" {
+		return
+	}
+	rem := p.buf
+	p.buf = ""
+	if p.secret != "" {
+		rem = llm.RedactText(rem, p.secret)
+	}
+	p.emit(rem)
+}
+
+func (p *streamPrinter) emit(text string) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if !p.started {
+		text = strings.TrimLeft(text, " \t\r\n")
+		if text == "" {
+			return
+		}
+		if p.onFirst != nil {
+			p.onFirst()
+		}
+		fmt.Fprintf(p.out, "%s ", p.theme.Bold(p.theme.Green("Agent:")))
+		p.started = true
+	}
+	safe := ui.SanitizeTerminal(text)
+	if safe == "" {
+		return
+	}
+	fmt.Fprint(p.out, safe)
+	p.lastByte = safe[len(safe)-1]
+}
+
+func (p *streamPrinter) FinishLine() {
+	if p.started && p.lastByte != '\n' {
+		fmt.Fprintln(p.out)
+		p.lastByte = '\n'
+	}
+}
+
+func pendingSecretPrefixLen(s, secret string) int {
+	if secret == "" || s == "" {
+		return 0
+	}
+	maxLen := len(secret) - 1
+	if maxLen > len(s) {
+		maxLen = len(s)
+	}
+	for n := maxLen; n > 0; n-- {
+		if strings.HasPrefix(secret, s[len(s)-n:]) {
+			return n
+		}
+	}
+	return 0
 }
