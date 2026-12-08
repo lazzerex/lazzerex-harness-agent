@@ -27,38 +27,67 @@ func (a *Agent) recordToolTrace(tool, decision string, dur time.Duration, err er
 	})
 }
 
-func (a *Agent) logToolResult(icon, label, result string, err error, elapsed time.Duration) string {
-	dur := ui.FormatDurationShort(elapsed)
+func (a *Agent) emitToolResult(tool, target string, status ToolStatus, result string, err error, elapsed time.Duration) string {
+	sink := a.getSink()
 	if err != nil {
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Dim("· error ("+dur+")"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    tool,
+			Target:  target,
+			Status:  ToolError,
+			Elapsed: elapsed,
+			Err:     err,
+		})
 		return "ERROR: " + err.Error()
 	}
-	summary := ui.SummarizeOutput(result)
-	fmt.Fprintf(a.Out, "  %s %s %s\n", icon, label, a.Theme.Dim(fmt.Sprintf("· %s (%s)", summary, dur)))
+	sink.OnToolResult(ToolResultEvent{
+		Tool:    tool,
+		Target:  target,
+		Status:  status,
+		Summary: ui.SummarizeOutput(result),
+		Elapsed: elapsed,
+	})
 	return result
 }
 
-func (a *Agent) runApprovalTool(tool, label, proposal string, propErr error, exec func() (string, error)) string {
+func (a *Agent) runApprovalTool(ctx context.Context, tool, target, proposal string, propErr error, exec func() (string, error)) string {
+	sink := a.getSink()
 	if propErr != nil {
 		a.recordToolTrace(tool, "blocked", 0, propErr)
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    tool,
+			Target:  target,
+			Status:  ToolBlocked,
+			Summary: "blocked",
+			Err:     propErr,
+		})
 		return "ERROR: " + propErr.Error()
 	}
-	approved, err := ui.AskApproval(a.Reader, a.Out, a.Theme, proposal)
+	decision, err := sink.RequestApproval(ctx, ApprovalRequest{
+		Tool:        tool,
+		Target:      target,
+		Proposal:    proposal,
+		AllowAlways: false,
+	})
 	if err != nil {
 		a.recordToolTrace(tool, "denied", 0, err)
 		return "ERROR: read approval: " + err.Error()
 	}
-	if !approved {
+	if decision == ApprovalDenied {
 		a.recordToolTrace(tool, "denied", 0, nil)
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    tool,
+			Target:  target,
+			Status:  ToolDenied,
+			Summary: "denied",
+		})
 		return DeniedToolResult
 	}
+	sink.OnToolStart(tool, target)
 	start := time.Now()
 	res, err := exec()
 	elapsed := time.Since(start)
 	a.recordToolTrace(tool, "approved", elapsed, err)
-	return a.logToolResult(a.Theme.Green("✔"), label, res, err, elapsed)
+	return a.emitToolResult(tool, target, ToolApproved, res, err, elapsed)
 }
 
 func (a *Agent) shuntOutput(result string) string {
@@ -68,45 +97,68 @@ func (a *Agent) shuntOutput(result string) string {
 	return a.Outputs.Shunt(result, inlineShuntLimit)
 }
 
-func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal string, propErr error) string {
+func (a *Agent) runCommandTool(ctx context.Context, command, proposal string, propErr error) string {
+	sink := a.getSink()
 	if propErr != nil {
 		a.recordToolTrace("run_command", "blocked", 0, propErr)
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    "run_command",
+			Status:  ToolBlocked,
+			Summary: "blocked",
+			Err:     propErr,
+		})
 		return "ERROR: " + propErr.Error()
 	}
 	risky := tools.CommandRiskWarning(command) != ""
 	decisionLabel := "approved"
 	if !risky && a.Policy.IsCommandAllowed(command) {
 		decisionLabel = "session_allow"
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Cyan("●"), label, a.Theme.Dim("· session allow"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    "run_command",
+			Status:  ToolSessionAllow,
+			Summary: "session allow",
+		})
 	} else {
-		decision, err := ui.AskCommandApproval(a.Reader, a.Out, a.Theme, proposal, !risky)
+		decision, err := sink.RequestApproval(ctx, ApprovalRequest{
+			Tool:        "run_command",
+			Proposal:    proposal,
+			AllowAlways: !risky,
+		})
 		if err != nil {
 			a.recordToolTrace("run_command", "denied", 0, err)
 			return "ERROR: read approval: " + err.Error()
 		}
-		if decision == ui.ApprovalDenied {
+		if decision == ApprovalDenied {
 			a.recordToolTrace("run_command", "denied", 0, nil)
-			fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
+			sink.OnToolResult(ToolResultEvent{
+				Tool:    "run_command",
+				Status:  ToolDenied,
+				Summary: "denied",
+			})
 			return DeniedToolResult
 		}
-		if decision == ui.ApprovalAlways && !risky {
+		if decision == ApprovalAlways && !risky {
 			a.Policy.AllowCommand(command)
 		}
 	}
 	start := time.Now()
-	sp := ui.StartSpinner(a.Out, a.Theme, "Running command...")
+	sink.OnStatus("Running command…")
 	res, err := tools.RunCommandWithSandbox(ctx, a.Workdir, command, a.Sandbox)
-	sp.Stop()
+	sink.OnStatus("")
 	elapsed := time.Since(start)
 	a.recordToolTrace("run_command", decisionLabel, elapsed, err)
-	return a.logToolResult(a.Theme.Green("✔"), label, res, err, elapsed)
+	return a.emitToolResult("run_command", "", ToolApproved, res, err, elapsed)
 }
 
 func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
+	sink := a.getSink()
 	if !a.Policy.IsToolAllowed(call.Name) {
 		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("disabled in plan mode"))
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    call.Name,
+			Status:  ToolBlocked,
+			Summary: "blocked (plan mode)",
+		})
 		return fmt.Sprintf("ERROR: tool %q is disabled in plan mode (read-only)", call.Name)
 	}
 	switch call.Name {
@@ -119,11 +171,13 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if strings.TrimSpace(display) == "" {
 			display = "."
 		}
+		target := fmt.Sprintf("%q", ui.SanitizeInline(display))
+		sink.OnToolStart("list_dir", target)
 		start := time.Now()
 		res, err := tools.ListDir(a.Workdir, path)
 		elapsed := time.Since(start)
 		a.recordToolTrace("list_dir", "auto", elapsed, err)
-		return a.logToolResult(a.Theme.Cyan("●"), fmt.Sprintf("%s %q", a.Theme.Bold("list_dir"), ui.SanitizeInline(display)), res, err, elapsed)
+		return a.emitToolResult("list_dir", target, ToolAuto, res, err, elapsed)
 
 	case "read_file":
 		path, ok := requiredStringArg(call.Args, "path")
@@ -138,15 +192,16 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if !ok {
 			return "ERROR: invalid end_line argument"
 		}
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("read_file"), ui.SanitizeInline(path))
+		target := fmt.Sprintf("%q", ui.SanitizeInline(path))
 		if startLine > 0 || endLine > 0 {
-			label = fmt.Sprintf("%s %q (L%d-L%d)", a.Theme.Bold("read_file"), ui.SanitizeInline(path), startLine, endLine)
+			target = fmt.Sprintf("%q (L%d-L%d)", ui.SanitizeInline(path), startLine, endLine)
 		}
+		sink.OnToolStart("read_file", target)
 		start := time.Now()
 		res, err := tools.ReadFileRange(a.Workdir, path, startLine, endLine)
 		elapsed := time.Since(start)
 		a.recordToolTrace("read_file", "auto", elapsed, err)
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
+		return a.emitToolResult("read_file", target, ToolAuto, res, err, elapsed)
 
 	case "glob_files":
 		pattern, ok := requiredStringArg(call.Args, "pattern")
@@ -161,12 +216,13 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if strings.TrimSpace(displayPath) == "" {
 			displayPath = "."
 		}
+		target := fmt.Sprintf("%q in %q", ui.SanitizeInline(pattern), ui.SanitizeInline(displayPath))
+		sink.OnToolStart("glob_files", target)
 		start := time.Now()
 		res, err := tools.GlobFiles(a.Workdir, pattern, path)
 		elapsed := time.Since(start)
 		a.recordToolTrace("glob_files", "auto", elapsed, err)
-		label := fmt.Sprintf("%s %q in %q", a.Theme.Bold("glob_files"), ui.SanitizeInline(pattern), ui.SanitizeInline(displayPath))
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
+		return a.emitToolResult("glob_files", target, ToolAuto, res, err, elapsed)
 
 	case "search_files":
 		query, ok := requiredStringArg(call.Args, "query")
@@ -181,12 +237,13 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if strings.TrimSpace(displayPath) == "" {
 			displayPath = "."
 		}
+		target := fmt.Sprintf("%q in %q", ui.SanitizeInline(query), ui.SanitizeInline(displayPath))
+		sink.OnToolStart("search_files", target)
 		start := time.Now()
 		res, err := tools.SearchFiles(a.Workdir, query, path)
 		elapsed := time.Since(start)
 		a.recordToolTrace("search_files", "auto", elapsed, err)
-		label := fmt.Sprintf("%s %q in %q", a.Theme.Bold("search_files"), ui.SanitizeInline(query), ui.SanitizeInline(displayPath))
-		out := a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
+		out := a.emitToolResult("search_files", target, ToolAuto, res, err, elapsed)
 		return a.shuntOutput(out)
 
 	case "read_output":
@@ -202,12 +259,13 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if !ok {
 			return "ERROR: invalid end_line argument"
 		}
+		target := fmt.Sprintf("%q", ui.SanitizeInline(id))
+		sink.OnToolStart("read_output", target)
 		start := time.Now()
 		res, err := a.Outputs.ReadSlice(id, startLine, endLine)
 		elapsed := time.Since(start)
 		a.recordToolTrace("read_output", "auto", elapsed, err)
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("read_output"), ui.SanitizeInline(id))
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
+		return a.emitToolResult("read_output", target, ToolAuto, res, err, elapsed)
 
 	case "write_file":
 		path, ok := requiredStringArg(call.Args, "path")
@@ -218,9 +276,9 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if !ok {
 			return "ERROR: missing or invalid content argument"
 		}
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("write_file"), ui.SanitizeInline(path))
+		target := fmt.Sprintf("%q", ui.SanitizeInline(path))
 		proposal, snap, propErr := tools.FormatWriteProposal(a.Workdir, path, content, a.Theme)
-		return a.runApprovalTool("write_file", label, proposal, propErr, func() (string, error) {
+		return a.runApprovalTool(ctx, "write_file", target, proposal, propErr, func() (string, error) {
 			return a.writeWithCheckpoint(path, func() (string, error) {
 				return tools.WriteFileChecked(a.Workdir, path, content, snap)
 			})
@@ -239,9 +297,9 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if !ok {
 			return "ERROR: missing or invalid new_text argument"
 		}
-		label := fmt.Sprintf("%s %q", a.Theme.Bold("edit_file"), ui.SanitizeInline(path))
+		target := fmt.Sprintf("%q", ui.SanitizeInline(path))
 		proposal, snap, propErr := tools.FormatEditProposal(a.Workdir, path, oldText, newText, a.Theme)
-		return a.runApprovalTool("edit_file", label, proposal, propErr, func() (string, error) {
+		return a.runApprovalTool(ctx, "edit_file", target, proposal, propErr, func() (string, error) {
 			return a.writeWithCheckpoint(path, func() (string, error) {
 				return tools.EditFileChecked(a.Workdir, path, oldText, newText, snap)
 			})
@@ -252,14 +310,17 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		if !ok {
 			return "ERROR: missing or invalid command argument"
 		}
-		label := a.Theme.Bold("run_command")
 		proposal, propErr := tools.FormatCommandProposalWithSandbox(command, a.Sandbox.ActiveBackend(), a.Theme)
-		out := a.runCommandTool(ctx, label, command, proposal, propErr)
+		out := a.runCommandTool(ctx, command, proposal, propErr)
 		return a.shuntOutput(out)
 
 	default:
 		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("unknown tool"))
-		fmt.Fprintf(a.Out, "  %s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· unknown tool"))
+		sink.OnToolResult(ToolResultEvent{
+			Tool:    call.Name,
+			Status:  ToolBlocked,
+			Summary: "unknown tool",
+		})
 		return fmt.Sprintf("ERROR: unknown tool %q", call.Name)
 	}
 }
