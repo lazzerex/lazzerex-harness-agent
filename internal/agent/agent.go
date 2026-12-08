@@ -38,6 +38,7 @@ type Agent struct {
 	Generate         GenerateFunc
 	GetModel         func() string
 	SetModel         func(string)
+	GetModels        func() []string
 	Model            string
 	Workdir          string
 	MaxSteps         int
@@ -68,6 +69,29 @@ func (a *Agent) UpdateModel(model string) {
 	a.Model = model
 	if a.SetModel != nil {
 		a.SetModel(model)
+	}
+}
+
+func (a *Agent) AvailableModels() []string {
+	if a.GetModels != nil {
+		if models := a.GetModels(); len(models) > 0 {
+			return models
+		}
+	}
+	if active := a.ActiveModel(); active != "" {
+		return []string{active}
+	}
+	return nil
+}
+
+func (a *Agent) notifyModelRotation(prevModel string) {
+	curModel := a.ActiveModel()
+	if curModel == "" || prevModel == "" || curModel == prevModel {
+		return
+	}
+	a.Model = curModel
+	if a.Out != nil {
+		fmt.Fprintf(a.Out, "%s\n", a.Theme.Yellow(fmt.Sprintf("Model rotated: %s -> %s", prevModel, curModel)))
 	}
 }
 
@@ -131,9 +155,11 @@ func (a *Agent) RunTurn(ctx context.Context, history []*genai.Content, input str
 			}
 		}
 
+		prevModel := a.ActiveModel()
 		sp := ui.StartSpinner(a.Out, a.Theme, "Thinking...")
 		resp, err := a.Generate(turnCtx, workHistory, genConfig)
 		sp.Stop()
+		a.notifyModelRotation(prevModel)
 
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -199,9 +225,11 @@ func (a *Agent) CompactHistory(ctx context.Context, history []*genai.Content) ([
 	defer stopSig()
 
 	reqHistory := append(slices.Clone(history), genai.NewContentFromText(compactPrompt, genai.RoleUser))
+	prevModel := a.ActiveModel()
 	sp := ui.StartSpinner(a.Out, a.Theme, "Compacting...")
 	resp, err := a.Generate(compactCtx, reqHistory, nil)
 	sp.Stop()
+	a.notifyModelRotation(prevModel)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return history, context.Canceled
