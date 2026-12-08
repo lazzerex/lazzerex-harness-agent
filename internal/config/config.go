@@ -27,6 +27,7 @@ var allowedEnvKeys = map[string]bool{
 	"AGENT_MAX_STEPS":          true,
 	"AGENT_MAX_CONTEXT_TOKENS": true,
 	"AGENT_SANDBOX":            true,
+	"AGENT_TRACE_DIR":          true,
 }
 
 type Config struct {
@@ -37,6 +38,7 @@ type Config struct {
 	MaxSteps         int
 	MaxContextTokens int
 	Sandbox          string
+	TraceDir         string
 }
 
 func LoadDotEnv(path string) (map[string]string, error) {
@@ -182,6 +184,8 @@ func Load(envFile string) (Config, error) {
 		}
 	}
 
+	traceDir := lookupValue("AGENT_TRACE_DIR", dotEnv)
+
 	return Config{
 		APIKey:           apiKey,
 		Model:            model,
@@ -190,5 +194,6 @@ func Load(envFile string) (Config, error) {
 		MaxSteps:         maxSteps,
 		MaxContextTokens: maxContextTokens,
 		Sandbox:          sandboxMode,
+		TraceDir:         traceDir,
 	}, nil
 }
