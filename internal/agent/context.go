@@ -6,7 +6,6 @@ import (
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
-	"google.golang.org/genai"
 )
 
 const (
@@ -42,55 +41,45 @@ func (u *SessionUsage) Reset() {
 	*u = SessionUsage{}
 }
 
-func PruneHistory(history []*genai.Content, maxTokens, currentTokens int) ([]*genai.Content, int) {
+func PruneHistory(history []llm.Message, maxTokens, currentTokens int) ([]llm.Message, int) {
 	if maxTokens <= 0 || currentTokens <= maxTokens || len(history) <= keepRecentMessages {
 		return history, 0
 	}
 
 	cutoff := len(history) - keepRecentMessages
-	cloned := make([]*genai.Content, len(history))
+	cloned := make([]llm.Message, len(history))
 	copy(cloned, history)
 
 	pruned := 0
 	for i := 0; i < cutoff; i++ {
 		msg := cloned[i]
-		if msg == nil || len(msg.Parts) == 0 {
+		if len(msg.Parts) == 0 {
 			continue
 		}
 
 		modified := false
-		newParts := make([]*genai.Part, len(msg.Parts))
+		newParts := make([]llm.Part, len(msg.Parts))
 		copy(newParts, msg.Parts)
 
 		for j, part := range newParts {
-			if part == nil || part.FunctionResponse == nil {
+			if part.ToolResult == nil {
 				continue
 			}
-			rawOut, ok := part.FunctionResponse.Response["output"].(string)
-			if !ok || len(rawOut) <= minPrunableOutputBytes || strings.HasPrefix(rawOut, "[pruned tool output:") {
+			rawOut := part.ToolResult.Output
+			if len(rawOut) <= minPrunableOutputBytes || strings.HasPrefix(rawOut, "[pruned tool output:") {
 				continue
 			}
 
-			stub := fmt.Sprintf("[pruned tool output: %s, %d bytes]", part.FunctionResponse.Name, len(rawOut))
-			newResp := make(map[string]any, len(part.FunctionResponse.Response))
-			for k, v := range part.FunctionResponse.Response {
-				newResp[k] = v
-			}
-			newResp["output"] = stub
-
-			partCopy := *part
-			frCopy := *part.FunctionResponse
-			frCopy.Response = newResp
-			partCopy.FunctionResponse = &frCopy
-			newParts[j] = &partCopy
+			trCopy := *part.ToolResult
+			trCopy.Output = fmt.Sprintf("[pruned tool output: %s, %d bytes]", trCopy.Name, len(rawOut))
+			newParts[j].ToolResult = &trCopy
 			modified = true
 			pruned++
 		}
 
 		if modified {
-			msgCopy := *msg
-			msgCopy.Parts = newParts
-			cloned[i] = &msgCopy
+			msg.Parts = newParts
+			cloned[i] = msg
 		}
 	}
 
