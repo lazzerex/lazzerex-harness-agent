@@ -14,25 +14,84 @@ import (
 const (
 	MaxTransientRetries = 3
 	baseRetryDelay      = 2 * time.Second
+	MaxModelNameLen     = 128
+	MaxModelPoolSize    = 20
 )
 
 type Client struct {
 	client *genai.Client
 	model  string
+	models []string
 	apiKey string
 }
 
-func NewClient(ctx context.Context, apiKey, model string) (*Client, error) {
+func ValidateModelName(name string) error {
+	if len(name) == 0 || len(name) > MaxModelNameLen {
+		return fmt.Errorf("invalid model name length (must be 1-%d chars)", MaxModelNameLen)
+	}
+	if strings.Contains(name, "..") {
+		return fmt.Errorf("invalid model name %q: must not contain '..'", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return fmt.Errorf("invalid model name %q: must start with alphanumeric character", name)
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return fmt.Errorf("invalid model name %q: contains disallowed character", name)
+		}
+	}
+	return nil
+}
+
+func ParseModelList(raw string) ([]string, error) {
+	return validateModels(strings.Split(raw, ","))
+}
+
+func validateModels(rawModels []string) ([]string, error) {
+	seen := make(map[string]bool, len(rawModels))
+	models := make([]string, 0, len(rawModels))
+	for _, part := range rawModels {
+		m := strings.TrimSpace(part)
+		if m == "" {
+			continue
+		}
+		if err := ValidateModelName(m); err != nil {
+			return nil, err
+		}
+		if seen[m] {
+			continue
+		}
+		seen[m] = true
+		models = append(models, m)
+		if len(models) > MaxModelPoolSize {
+			return nil, fmt.Errorf("too many models configured (max %d)", MaxModelPoolSize)
+		}
+	}
+	if len(models) == 0 {
+		return nil, errors.New("must contain at least one model")
+	}
+	return models, nil
+}
+
+func NewClient(ctx context.Context, apiKey string, models []string) (*Client, error) {
+	clean, err := validateModels(models)
+	if err != nil {
+		return nil, fmt.Errorf("configure models: %w", err)
+	}
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:      apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
 	})
 	if err != nil {
 		return nil, RedactSecret(fmt.Errorf("create Gemini client: %w", err), apiKey)
 	}
 	return &Client{
 		client: client,
-		model:  model,
+		model:  clean[0],
+		models: clean,
 		apiKey: apiKey,
 	}, nil
 }
@@ -41,7 +100,16 @@ func (c *Client) Model() string {
 	return c.model
 }
 
+func (c *Client) Models() []string {
+	out := make([]string, len(c.models))
+	copy(out, c.models)
+	return out
+}
+
 func (c *Client) SetModel(model string) {
+	if err := ValidateModelName(model); err != nil {
+		return
+	}
 	c.model = model
 }
 
@@ -50,18 +118,26 @@ func (c *Client) Generate(
 	history []*genai.Content,
 	config *genai.GenerateContentConfig,
 ) (*genai.GenerateContentResponse, error) {
-	resp, err := generateWithRetry(
+	resp, usedModel, err := generateWithModelRotation(
 		ctx,
-		func(callCtx context.Context) (*genai.GenerateContentResponse, error) {
-			return c.client.Models.GenerateContent(callCtx, c.model, history, config)
+		c.model,
+		c.models,
+		func(callCtx context.Context, model string) (*genai.GenerateContentResponse, error) {
+			return c.client.Models.GenerateContent(callCtx, model, history, config)
 		},
 		sleepWithContext,
 	)
+	if usedModel != "" && usedModel != c.model {
+		c.model = usedModel
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, context.Canceled
 		}
 		if IsRateLimitError(err) {
+			if len(c.models) > 1 {
+				return nil, fmt.Errorf("rate limit reached across all %d models; wait a moment and try again", len(c.models))
+			}
 			return nil, errors.New("rate limit reached after retries; wait a moment and try again")
 		}
 		if IsServiceUnavailableError(err) {
@@ -70,6 +146,102 @@ func (c *Client) Generate(
 		return nil, RedactSecret(err, c.apiKey)
 	}
 	return resp, nil
+}
+
+func buildModelPool(active string, base []string) []string {
+	seen := make(map[string]bool, len(base)+1)
+	out := make([]string, 0, len(base)+1)
+	if active != "" {
+		inBase := false
+		for _, m := range base {
+			if m == active {
+				inBase = true
+				break
+			}
+		}
+		if !inBase {
+			seen[active] = true
+			out = append(out, active)
+		}
+	}
+	for _, m := range base {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	if len(out) == 0 && active != "" {
+		out = append(out, active)
+	}
+	return out
+}
+
+func rotationOrder(current string, pool []string) []string {
+	models := buildModelPool(current, pool)
+	if len(models) <= 1 || current == "" {
+		return models
+	}
+	start := 0
+	for i, m := range models {
+		if m == current {
+			start = i
+			break
+		}
+	}
+	ordered := make([]string, 0, len(models))
+	ordered = append(ordered, models[start:]...)
+	ordered = append(ordered, models[:start]...)
+	return ordered
+}
+
+func NextModel(current string, pool []string) (string, bool) {
+	ordered := rotationOrder(current, pool)
+	if len(ordered) <= 1 {
+		return current, false
+	}
+	return ordered[1], true
+}
+
+func generateWithModelRotation(
+	ctx context.Context,
+	current string,
+	pool []string,
+	call func(context.Context, string) (*genai.GenerateContentResponse, error),
+	sleep func(context.Context, time.Duration) error,
+) (*genai.GenerateContentResponse, string, error) {
+	candidates := rotationOrder(current, pool)
+	if len(candidates) <= 1 {
+		resp, err := generateWithRetry(
+			ctx,
+			func(callCtx context.Context) (*genai.GenerateContentResponse, error) {
+				return call(callCtx, current)
+			},
+			sleep,
+		)
+		return resp, current, err
+	}
+
+	var lastErr error
+	for round := 0; round <= 1; round++ {
+		for _, model := range candidates {
+			resp, err := call(ctx, model)
+			if err == nil {
+				return resp, model, nil
+			}
+			lastErr = err
+			if !isRetryableAPIError(err) {
+				return nil, current, err
+			}
+		}
+		if round == 0 {
+			if sleepErr := sleep(ctx, baseRetryDelay); sleepErr != nil {
+				return nil, current, sleepErr
+			}
+		}
+	}
+	return nil, current, lastErr
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
