@@ -9,8 +9,23 @@ import (
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/trace"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
+
+func (a *Agent) recordToolTrace(tool, decision string, dur time.Duration, err error) {
+	errMsg := ""
+	if err != nil {
+		errMsg = llm.RedactSecret(err, a.APIKey).Error()
+	}
+	a.recordTrace(trace.Event{
+		Type:       trace.EventToolCall,
+		Tool:       tool,
+		Decision:   decision,
+		DurationMS: dur.Milliseconds(),
+		Error:      errMsg,
+	})
+}
 
 func (a *Agent) logToolResult(icon, label, result string, err error, elapsed time.Duration) string {
 	dur := ui.FormatDurationShort(elapsed)
@@ -23,22 +38,27 @@ func (a *Agent) logToolResult(icon, label, result string, err error, elapsed tim
 	return result
 }
 
-func (a *Agent) runApprovalTool(label, proposal string, propErr error, exec func() (string, error)) string {
+func (a *Agent) runApprovalTool(tool, label, proposal string, propErr error, exec func() (string, error)) string {
 	if propErr != nil {
+		a.recordToolTrace(tool, "blocked", 0, propErr)
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
 		return "ERROR: " + propErr.Error()
 	}
 	approved, err := ui.AskApproval(a.Reader, a.Out, a.Theme, proposal)
 	if err != nil {
+		a.recordToolTrace(tool, "denied", 0, err)
 		return "ERROR: read approval: " + err.Error()
 	}
 	if !approved {
+		a.recordToolTrace(tool, "denied", 0, nil)
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
 		return DeniedToolResult
 	}
 	start := time.Now()
 	res, err := exec()
-	return a.logToolResult(a.Theme.Green("✔"), label, res, err, time.Since(start))
+	elapsed := time.Since(start)
+	a.recordToolTrace(tool, "approved", elapsed, err)
+	return a.logToolResult(a.Theme.Green("✔"), label, res, err, elapsed)
 }
 
 func (a *Agent) shuntOutput(result string) string {
@@ -50,18 +70,23 @@ func (a *Agent) shuntOutput(result string) string {
 
 func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal string, propErr error) string {
 	if propErr != nil {
+		a.recordToolTrace("run_command", "blocked", 0, propErr)
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), label, a.Theme.Red("· blocked"))
 		return "ERROR: " + propErr.Error()
 	}
 	risky := tools.CommandRiskWarning(command) != ""
+	decisionLabel := "approved"
 	if !risky && a.Policy.IsCommandAllowed(command) {
+		decisionLabel = "session_allow"
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Cyan("●"), label, a.Theme.Dim("· session allow"))
 	} else {
 		decision, err := ui.AskCommandApproval(a.Reader, a.Out, a.Theme, proposal, !risky)
 		if err != nil {
+			a.recordToolTrace("run_command", "denied", 0, err)
 			return "ERROR: read approval: " + err.Error()
 		}
 		if decision == ui.ApprovalDenied {
+			a.recordToolTrace("run_command", "denied", 0, nil)
 			fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Yellow("○"), label, a.Theme.Dim("· denied"))
 			return DeniedToolResult
 		}
@@ -73,11 +98,14 @@ func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal str
 	sp := ui.StartSpinner(a.Out, a.Theme, "Running command...")
 	res, err := tools.RunCommandWithSandbox(ctx, a.Workdir, command, a.Sandbox)
 	sp.Stop()
-	return a.logToolResult(a.Theme.Green("✔"), label, res, err, time.Since(start))
+	elapsed := time.Since(start)
+	a.recordToolTrace("run_command", decisionLabel, elapsed, err)
+	return a.logToolResult(a.Theme.Green("✔"), label, res, err, elapsed)
 }
 
 func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 	if !a.Policy.IsToolAllowed(call.Name) {
+		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("disabled in plan mode"))
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
 		return fmt.Sprintf("ERROR: tool %q is disabled in plan mode (read-only)", call.Name)
 	}
@@ -93,7 +121,9 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		start := time.Now()
 		res, err := tools.ListDir(a.Workdir, path)
-		return a.logToolResult(a.Theme.Cyan("●"), fmt.Sprintf("%s %q", a.Theme.Bold("list_dir"), ui.SanitizeInline(display)), res, err, time.Since(start))
+		elapsed := time.Since(start)
+		a.recordToolTrace("list_dir", "auto", elapsed, err)
+		return a.logToolResult(a.Theme.Cyan("●"), fmt.Sprintf("%s %q", a.Theme.Bold("list_dir"), ui.SanitizeInline(display)), res, err, elapsed)
 
 	case "read_file":
 		path, ok := requiredStringArg(call.Args, "path")
@@ -114,7 +144,9 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		start := time.Now()
 		res, err := tools.ReadFileRange(a.Workdir, path, startLine, endLine)
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, time.Since(start))
+		elapsed := time.Since(start)
+		a.recordToolTrace("read_file", "auto", elapsed, err)
+		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
 
 	case "glob_files":
 		pattern, ok := requiredStringArg(call.Args, "pattern")
@@ -131,8 +163,10 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		start := time.Now()
 		res, err := tools.GlobFiles(a.Workdir, pattern, path)
+		elapsed := time.Since(start)
+		a.recordToolTrace("glob_files", "auto", elapsed, err)
 		label := fmt.Sprintf("%s %q in %q", a.Theme.Bold("glob_files"), ui.SanitizeInline(pattern), ui.SanitizeInline(displayPath))
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, time.Since(start))
+		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
 
 	case "search_files":
 		query, ok := requiredStringArg(call.Args, "query")
@@ -149,8 +183,10 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		start := time.Now()
 		res, err := tools.SearchFiles(a.Workdir, query, path)
+		elapsed := time.Since(start)
+		a.recordToolTrace("search_files", "auto", elapsed, err)
 		label := fmt.Sprintf("%s %q in %q", a.Theme.Bold("search_files"), ui.SanitizeInline(query), ui.SanitizeInline(displayPath))
-		out := a.logToolResult(a.Theme.Cyan("●"), label, res, err, time.Since(start))
+		out := a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
 		return a.shuntOutput(out)
 
 	case "read_output":
@@ -168,8 +204,10 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		start := time.Now()
 		res, err := a.Outputs.ReadSlice(id, startLine, endLine)
+		elapsed := time.Since(start)
+		a.recordToolTrace("read_output", "auto", elapsed, err)
 		label := fmt.Sprintf("%s %q", a.Theme.Bold("read_output"), ui.SanitizeInline(id))
-		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, time.Since(start))
+		return a.logToolResult(a.Theme.Cyan("●"), label, res, err, elapsed)
 
 	case "write_file":
 		path, ok := requiredStringArg(call.Args, "path")
@@ -182,7 +220,7 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		label := fmt.Sprintf("%s %q", a.Theme.Bold("write_file"), ui.SanitizeInline(path))
 		proposal, snap, propErr := tools.FormatWriteProposal(a.Workdir, path, content, a.Theme)
-		return a.runApprovalTool(label, proposal, propErr, func() (string, error) {
+		return a.runApprovalTool("write_file", label, proposal, propErr, func() (string, error) {
 			return a.writeWithCheckpoint(path, func() (string, error) {
 				return tools.WriteFileChecked(a.Workdir, path, content, snap)
 			})
@@ -203,7 +241,7 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		}
 		label := fmt.Sprintf("%s %q", a.Theme.Bold("edit_file"), ui.SanitizeInline(path))
 		proposal, snap, propErr := tools.FormatEditProposal(a.Workdir, path, oldText, newText, a.Theme)
-		return a.runApprovalTool(label, proposal, propErr, func() (string, error) {
+		return a.runApprovalTool("edit_file", label, proposal, propErr, func() (string, error) {
 			return a.writeWithCheckpoint(path, func() (string, error) {
 				return tools.EditFileChecked(a.Workdir, path, oldText, newText, snap)
 			})
@@ -220,6 +258,7 @@ func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 		return a.shuntOutput(out)
 
 	default:
+		a.recordToolTrace(call.Name, "blocked", 0, fmt.Errorf("unknown tool"))
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· unknown tool"))
 		return fmt.Sprintf("ERROR: unknown tool %q", call.Name)
 	}
