@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/agent"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/config"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/sandbox"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/trace"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
@@ -40,6 +42,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	var recorder *trace.Recorder
+	if !strings.EqualFold(cfg.TraceDir, "off") {
+		traceDir := cfg.TraceDir
+		if traceDir == "" {
+			if defDir, err := trace.DefaultDir(); err == nil {
+				traceDir = defDir
+			}
+		}
+		if traceDir != "" {
+			if err := trace.ValidateTraceDirOutsideWorkdir(traceDir, cfg.Workdir); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: session tracing disabled: %v\n", err)
+			} else if rec, err := trace.NewRecorder(traceDir, "", cfg.Model, cfg.Workdir, cfg.APIKey); err == nil {
+				recorder = rec
+				defer recorder.Close()
+			} else {
+				fmt.Fprintf(os.Stderr, "warning: session tracing disabled: %v\n", err)
+			}
+		}
+	}
+
 	ag := &agent.Agent{
 		Provider:         client,
 		Model:            cfg.Model,
@@ -50,6 +72,7 @@ func main() {
 		Outputs:          tools.NewOutputStore(),
 		Checkpoints:      &agent.CheckpointStack{},
 		Sandbox:          execCfg,
+		Trace:            recorder,
 	}
 
 	theme := ui.NewTheme(os.Stdout)
