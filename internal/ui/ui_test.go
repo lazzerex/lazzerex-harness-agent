@@ -64,9 +64,39 @@ func TestSanitizeTerminalBlocksEscapeInjection(t *testing.T) {
 
 	var bannerBuf bytes.Buffer
 	RenderBanner(&bannerBuf, Theme{Color: false}, "model-a", "/tmp/\x1b[31mwork", "bwrap", 10)
-	RenderPrompt(&bannerBuf, Theme{Color: false}, "model-a", "/tmp/\x1b[31mwork", "ask", 0, 0, false)
+	RenderPrompt(&bannerBuf, Theme{Color: false}, PromptMeta{
+		Model:   "model-a",
+		Workdir: "/tmp/\x1b[31mwork",
+		Mode:    "ask",
+		Sandbox: "bwrap",
+	})
 	if strings.ContainsRune(bannerBuf.String(), '\x1b') {
 		t.Fatalf("banner or prompt leaked raw ESC from workdir: %q", bannerBuf.String())
+	}
+}
+
+func TestFormatStatusBarTruncateAndVisibleWindow(t *testing.T) {
+	theme := Theme{Color: true}
+	meta := PromptMeta{
+		Model:       "model-a",
+		Workdir:     "./workspace",
+		Mode:        "plan",
+		Sandbox:     "bwrap",
+		Turns:       2,
+		Tokens:      1420,
+		ExactTokens: true,
+	}
+	bar := FormatStatusBar(theme, meta, 80)
+	if got := VisibleWidth(bar); got != 80 {
+		t.Fatalf("status bar width = %d, want 80 (%q)", got, bar)
+	}
+	if !strings.Contains(bar, "[plan]") || !strings.Contains(bar, "model-a") || !strings.Contains(bar, "bwrap") {
+		t.Fatalf("status bar missing expected fields: %q", bar)
+	}
+
+	narrow := FormatStatusBar(theme, meta, 30)
+	if got := VisibleWidth(narrow); got > 30 {
+		t.Fatalf("narrow status bar overflowed width 30: got %d", got)
 	}
 }
 
@@ -150,11 +180,11 @@ func TestAskCommandApprovalAndPlanBadge(t *testing.T) {
 	}
 
 	var planOut, askOut bytes.Buffer
-	RenderPrompt(&planOut, plain, "m", "./w", "plan", 1, 10, true)
+	RenderPrompt(&planOut, plain, PromptMeta{Model: "m", Workdir: "./w", Mode: "plan", Turns: 1, Tokens: 10, ExactTokens: true})
 	if !strings.Contains(planOut.String(), "[plan] ") {
 		t.Fatalf("expected [plan] badge in prompt: %q", planOut.String())
 	}
-	RenderPrompt(&askOut, plain, "m", "./w", "ask", 1, 10, true)
+	RenderPrompt(&askOut, plain, PromptMeta{Model: "m", Workdir: "./w", Mode: "ask", Turns: 1, Tokens: 10, ExactTokens: true})
 	if strings.Contains(askOut.String(), "[plan]") {
 		t.Fatalf("unexpected [plan] badge in ask mode: %q", askOut.String())
 	}
