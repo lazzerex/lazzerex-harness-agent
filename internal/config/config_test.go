@@ -10,7 +10,7 @@ import (
 func clearConfigEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("GEMINI_MODEL", "")
+	t.Setenv("GEMINI_MODELS", "")
 	t.Setenv("AGENT_WORKDIR", "")
 	t.Setenv("AGENT_MAX_STEPS", "")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "")
@@ -19,6 +19,7 @@ func clearConfigEnv(t *testing.T) {
 
 func TestLoadMissingAPIKey(t *testing.T) {
 	clearConfigEnv(t)
+	t.Setenv("GEMINI_MODELS", "model-a,model-b")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
 	_, err := Load(missingFile)
@@ -27,9 +28,25 @@ func TestLoadMissingAPIKey(t *testing.T) {
 	}
 }
 
+func TestLoadMissingOrInvalidModels(t *testing.T) {
+	missingFile := filepath.Join(t.TempDir(), ".env")
+	for _, raw := range []string{"", "   ", ",,,", "../evil", "bad/model", "model?x=1"} {
+		t.Run(raw, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("GEMINI_API_KEY", "test-key")
+			t.Setenv("GEMINI_MODELS", raw)
+
+			if _, err := Load(missingFile); err == nil {
+				t.Fatalf("expected error for GEMINI_MODELS=%q, got nil", raw)
+			}
+		})
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("GEMINI_MODELS", "model-a, model-b, model-a")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
 	cfg, err := Load(missingFile)
@@ -39,8 +56,11 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.APIKey != "test-key" {
 		t.Fatalf("expected APIKey to match env var")
 	}
-	if cfg.Model != DefaultModel {
-		t.Fatalf("Model = %q, want %q", cfg.Model, DefaultModel)
+	if cfg.Model != "model-a" {
+		t.Fatalf("Model = %q, want model-a", cfg.Model)
+	}
+	if len(cfg.Models) != 2 || cfg.Models[0] != "model-a" || cfg.Models[1] != "model-b" {
+		t.Fatalf("Models = %v, want [model-a model-b]", cfg.Models)
 	}
 	if cfg.Workdir != DefaultWorkdir {
 		t.Fatalf("Workdir = %q, want %q", cfg.Workdir, DefaultWorkdir)
@@ -59,7 +79,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadCustomValues(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("GEMINI_API_KEY", "test-key")
-	t.Setenv("GEMINI_MODEL", "gemini-3.8-flash")
+	t.Setenv("GEMINI_MODELS", "model-x,model-y")
 	t.Setenv("AGENT_WORKDIR", "./custom")
 	t.Setenv("AGENT_MAX_STEPS", "7")
 	t.Setenv("AGENT_MAX_CONTEXT_TOKENS", "32000")
@@ -70,8 +90,11 @@ func TestLoadCustomValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Model != "gemini-3.8-flash" {
-		t.Fatalf("Model = %q, want %q", cfg.Model, "gemini-3.8-flash")
+	if cfg.Model != "model-x" {
+		t.Fatalf("Model = %q, want model-x", cfg.Model)
+	}
+	if len(cfg.Models) != 2 || cfg.Models[1] != "model-y" {
+		t.Fatalf("Models = %v, want [model-x model-y]", cfg.Models)
 	}
 	if cfg.Workdir != "./custom" {
 		t.Fatalf("Workdir = %q, want %q", cfg.Workdir, "./custom")
@@ -90,6 +113,7 @@ func TestLoadCustomValues(t *testing.T) {
 func TestLoadInvalidSandbox(t *testing.T) {
 	clearConfigEnv(t)
 	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("GEMINI_MODELS", "model-a")
 	t.Setenv("AGENT_SANDBOX", "docker")
 	missingFile := filepath.Join(t.TempDir(), ".env")
 
@@ -105,6 +129,7 @@ func TestLoadInvalidMaxSteps(t *testing.T) {
 		t.Run(raw, func(t *testing.T) {
 			clearConfigEnv(t)
 			t.Setenv("GEMINI_API_KEY", "test-key")
+			t.Setenv("GEMINI_MODELS", "model-a")
 			t.Setenv("AGENT_MAX_STEPS", raw)
 
 			if _, err := Load(missingFile); err == nil {
@@ -117,7 +142,7 @@ func TestLoadInvalidMaxSteps(t *testing.T) {
 func TestLoadFromDotEnv(t *testing.T) {
 	clearConfigEnv(t)
 	envFile := filepath.Join(t.TempDir(), ".env")
-	content := "# comment\nGEMINI_API_KEY=\"from-dotenv\"\nexport GEMINI_MODEL='gemini-3.8-flash'\nAGENT_WORKDIR=./sandbox\nAGENT_MAX_STEPS=9\nPATH=/evil\n"
+	content := "# comment\nGEMINI_API_KEY=\"from-dotenv\"\nexport GEMINI_MODELS='model-one,model-two'\nAGENT_WORKDIR=./sandbox\nAGENT_MAX_STEPS=9\nPATH=/evil\n"
 	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
 		t.Fatalf("write env file: %v", err)
 	}
@@ -129,8 +154,8 @@ func TestLoadFromDotEnv(t *testing.T) {
 	if cfg.APIKey != "from-dotenv" {
 		t.Fatalf("expected APIKey from .env")
 	}
-	if cfg.Model != "gemini-3.8-flash" {
-		t.Fatalf("Model = %q, want %q", cfg.Model, "gemini-3.8-flash")
+	if cfg.Model != "model-one" || len(cfg.Models) != 2 || cfg.Models[1] != "model-two" {
+		t.Fatalf("Model=%q Models=%v, want model-one and [model-one model-two]", cfg.Model, cfg.Models)
 	}
 	if cfg.Workdir != "./sandbox" {
 		t.Fatalf("Workdir = %q, want %q", cfg.Workdir, "./sandbox")
@@ -149,7 +174,7 @@ func TestLoadShellOverridesDotEnv(t *testing.T) {
 	t.Setenv("AGENT_MAX_STEPS", "20")
 
 	envFile := filepath.Join(t.TempDir(), ".env")
-	content := "GEMINI_API_KEY=from-dotenv\nGEMINI_MODEL=gemini-3.8-flash\nAGENT_MAX_STEPS=5\n"
+	content := "GEMINI_API_KEY=from-dotenv\nGEMINI_MODELS=model-env-a,model-env-b\nAGENT_MAX_STEPS=5\n"
 	if err := os.WriteFile(envFile, []byte(content), 0o600); err != nil {
 		t.Fatalf("write env file: %v", err)
 	}
@@ -161,8 +186,8 @@ func TestLoadShellOverridesDotEnv(t *testing.T) {
 	if cfg.APIKey != "from-shell" {
 		t.Fatalf("expected shell GEMINI_API_KEY to override .env")
 	}
-	if cfg.Model != "gemini-3.8-flash" {
-		t.Fatalf("Model = %q, want %q", cfg.Model, "gemini-3.8-flash")
+	if cfg.Model != "model-env-a" || len(cfg.Models) != 2 {
+		t.Fatalf("Model=%q Models=%v, want model-env-a and 2 models", cfg.Model, cfg.Models)
 	}
 	if cfg.MaxSteps != 20 {
 		t.Fatalf("MaxSteps = %d, want 20", cfg.MaxSteps)
