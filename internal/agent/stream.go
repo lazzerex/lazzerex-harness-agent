@@ -10,13 +10,17 @@ import (
 )
 
 type streamPrinter struct {
-	out      io.Writer
-	theme    ui.Theme
-	secret   string
-	onFirst  func()
-	buf      string
-	started  bool
-	lastByte byte
+	out          io.Writer
+	theme        ui.Theme
+	secret       string
+	maxWidth     int
+	onFirst      func()
+	buf          string
+	wordBuf      string
+	pendingSpace bool
+	col          int
+	started      bool
+	lastByte     byte
 }
 
 func (p *streamPrinter) Write(delta string) {
@@ -41,15 +45,15 @@ func (p *streamPrinter) Write(delta string) {
 }
 
 func (p *streamPrinter) Flush() {
-	if p.buf == "" {
-		return
+	if p.buf != "" {
+		rem := p.buf
+		p.buf = ""
+		if p.secret != "" {
+			rem = llm.RedactText(rem, p.secret)
+		}
+		p.emit(rem)
 	}
-	rem := p.buf
-	p.buf = ""
-	if p.secret != "" {
-		rem = llm.RedactText(rem, p.secret)
-	}
-	p.emit(rem)
+	p.flushWord()
 }
 
 func (p *streamPrinter) emit(text string) {
@@ -62,21 +66,97 @@ func (p *streamPrinter) emit(text string) {
 		if p.onFirst != nil {
 			p.onFirst()
 		}
-		fmt.Fprintf(p.out, "%s ", p.theme.Bold(p.theme.Green("Agent:")))
+		fmt.Fprintf(p.out, "%s ", p.theme.Green("●"))
 		p.started = true
+		p.col = 2
 	}
 	safe := ui.SanitizeTerminal(text)
 	if safe == "" {
 		return
 	}
-	fmt.Fprint(p.out, safe)
-	p.lastByte = safe[len(safe)-1]
+	if p.maxWidth <= 0 {
+		p.writeRaw(safe)
+		return
+	}
+	for _, r := range safe {
+		switch r {
+		case '\n':
+			p.flushWord()
+			p.pendingSpace = false
+			p.writeRaw("\n")
+			p.col = 0
+		case ' ', '\t':
+			p.flushWord()
+			if p.col > 0 {
+				p.pendingSpace = true
+			}
+		default:
+			p.wordBuf += string(r)
+			if p.col == 0 && ui.VisibleWidth(p.wordBuf) > p.maxWidth {
+				lines := strings.Split(ui.WrapText(p.wordBuf, p.maxWidth), "\n")
+				for _, line := range lines[:len(lines)-1] {
+					p.writeRaw(line + "\n")
+				}
+				p.wordBuf = lines[len(lines)-1]
+			}
+		}
+	}
+}
+
+func (p *streamPrinter) flushWord() {
+	if p.wordBuf == "" {
+		return
+	}
+	word := p.wordBuf
+	p.wordBuf = ""
+	ww := ui.VisibleWidth(word)
+	spaceW := 0
+	if p.pendingSpace && p.col > 0 {
+		spaceW = 1
+	}
+	if p.maxWidth <= 0 || p.col+spaceW+ww <= p.maxWidth {
+		if spaceW == 1 {
+			p.writeRaw(" ")
+		}
+		p.pendingSpace = false
+		p.writeRaw(word)
+		p.col += spaceW + ww
+		return
+	}
+	p.pendingSpace = false
+	if p.col > 0 {
+		p.writeRaw("\n")
+		p.col = 0
+	}
+	if ww <= p.maxWidth {
+		p.writeRaw(word)
+		p.col = ww
+		return
+	}
+	wrapped := ui.WrapText(word, p.maxWidth)
+	lines := strings.Split(wrapped, "\n")
+	for i, line := range lines {
+		if i > 0 {
+			p.writeRaw("\n")
+		}
+		p.writeRaw(line)
+		p.col = ui.VisibleWidth(line)
+	}
+}
+
+func (p *streamPrinter) writeRaw(s string) {
+	if s == "" {
+		return
+	}
+	fmt.Fprint(p.out, s)
+	p.lastByte = s[len(s)-1]
 }
 
 func (p *streamPrinter) FinishLine() {
 	if p.started && p.lastByte != '\n' {
 		fmt.Fprintln(p.out)
 		p.lastByte = '\n'
+		p.col = 0
 	}
 }
 
