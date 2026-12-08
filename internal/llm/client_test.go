@@ -208,3 +208,173 @@ func TestExtractUsage(t *testing.T) {
 		t.Fatalf("ExtractUsage = %+v, want %+v", got, want)
 	}
 }
+
+func TestValidateModelNameAndParseModelList(t *testing.T) {
+	for _, valid := range []string{"model-1", "model_2.5-preview", "A1.b_2-c"} {
+		if err := ValidateModelName(valid); err != nil {
+			t.Fatalf("ValidateModelName(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"-leading",
+		".leading",
+		"model..bad",
+		"a/b",
+		"model?key=1",
+		"model#frag",
+		"model\x1b[31m",
+		"has space",
+		strings.Repeat("a", MaxModelNameLen+1),
+	} {
+		if err := ValidateModelName(invalid); err == nil {
+			t.Fatalf("ValidateModelName(%q) expected error, got nil", invalid)
+		}
+	}
+
+	parsed, err := ParseModelList(" model-a , model-b , model-a , ")
+	if err != nil {
+		t.Fatalf("ParseModelList: %v", err)
+	}
+	if len(parsed) != 2 || parsed[0] != "model-a" || parsed[1] != "model-b" {
+		t.Fatalf("ParseModelList = %v, want [model-a model-b]", parsed)
+	}
+
+	if _, err := ParseModelList(" , , "); err == nil {
+		t.Fatal("expected error for empty model list")
+	}
+	if _, err := ParseModelList("model-a,../escape"); err == nil {
+		t.Fatal("expected error for invalid model in list")
+	}
+	tooMany := make([]string, MaxModelPoolSize+1)
+	for i := range tooMany {
+		tooMany[i] = "model-" + strings.Repeat("a", i+1)
+	}
+	if _, err := ParseModelList(strings.Join(tooMany, ",")); err == nil {
+		t.Fatal("expected error when exceeding MaxModelPoolSize")
+	}
+}
+
+func TestGenerateWithModelRotationSwitchesOnRateLimit(t *testing.T) {
+	pool := []string{"model-a", "model-b", "model-c", "model-d"}
+	var tried []string
+	slept := false
+
+	resp, usedModel, err := generateWithModelRotation(
+		context.Background(),
+		"model-b",
+		pool,
+		func(_ context.Context, model string) (*genai.GenerateContentResponse, error) {
+			tried = append(tried, model)
+			switch model {
+			case "model-b":
+				return nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED"}
+			case "model-c":
+				return nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE"}
+			default:
+				return &genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{
+						{Content: genai.NewContentFromText("rotated ok", genai.RoleModel)},
+					},
+				}, nil
+			}
+		},
+		func(context.Context, time.Duration) error {
+			slept = true
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Text() != "rotated ok" {
+		t.Fatalf("reply = %q, want rotated ok", resp.Text())
+	}
+	if usedModel != "model-d" {
+		t.Fatalf("usedModel = %q, want model-d", usedModel)
+	}
+	if slept {
+		t.Fatal("expected immediate rotation without sleeping when another model succeeds")
+	}
+	wantTried := []string{"model-b", "model-c", "model-d"}
+	if len(tried) != len(wantTried) {
+		t.Fatalf("tried = %v, want %v", tried, wantTried)
+	}
+	for i := range wantTried {
+		if tried[i] != wantTried[i] {
+			t.Fatalf("tried[%d] = %q, want %q", i, tried[i], wantTried[i])
+		}
+	}
+}
+
+func TestGenerateWithModelRotationExhaustsPoolAndDoesNotRotateOnBadRequest(t *testing.T) {
+	pool := []string{"m1", "m2"}
+	var tried []string
+	sleeps := 0
+
+	_, _, err := generateWithModelRotation(
+		context.Background(),
+		"m1",
+		pool,
+		func(_ context.Context, model string) (*genai.GenerateContentResponse, error) {
+			tried = append(tried, model)
+			return nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED"}
+		},
+		func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		},
+	)
+	if !IsRateLimitError(err) {
+		t.Fatalf("expected rate limit error, got %v", err)
+	}
+	if len(tried) != 4 || sleeps != 1 {
+		t.Fatalf("tried=%v sleeps=%d, want 4 calls and 1 sleep", tried, sleeps)
+	}
+
+	badCalls := 0
+	_, _, badErr := generateWithModelRotation(
+		context.Background(),
+		"m1",
+		pool,
+		func(_ context.Context, _ string) (*genai.GenerateContentResponse, error) {
+			badCalls++
+			return nil, genai.APIError{Code: http.StatusBadRequest, Message: "bad input"}
+		},
+		func(context.Context, time.Duration) error {
+			t.Fatal("must not sleep on 400 error")
+			return nil
+		},
+	)
+	if badErr == nil || badCalls != 1 {
+		t.Fatalf("badCalls=%d err=%v, want 1 call and error", badCalls, badErr)
+	}
+}
+
+func TestNextModelWrapsAroundPool(t *testing.T) {
+	pool := []string{"model-1", "model-2", "model-3"}
+	next, ok := NextModel("model-3", pool)
+	if !ok || next != "model-1" {
+		t.Fatalf("NextModel wrap = (%q, %v), want (model-1, true)", next, ok)
+	}
+	customPool := buildModelPool("custom-model", pool)
+	if len(customPool) != len(pool)+1 || customPool[0] != "custom-model" {
+		t.Fatalf("unexpected custom pool: %v", customPool)
+	}
+	if _, err := validateModels([]string{"model-a,model-b"}); err == nil {
+		t.Fatal("expected comma inside slice element to fail validateModels")
+	}
+
+	c := &Client{model: "model-1", models: []string{"model-1", "model-2"}}
+	c.SetModel("ad-hoc-model")
+	if c.Model() != "ad-hoc-model" {
+		t.Fatalf("Model() = %q, want ad-hoc-model", c.Model())
+	}
+	if len(c.Models()) != 2 {
+		t.Fatalf("SetModel must not grow configured pool, got %v", c.Models())
+	}
+	c.SetModel("../invalid")
+	if c.Model() != "ad-hoc-model" {
+		t.Fatalf("invalid SetModel mutated active model to %q", c.Model())
+	}
+}
