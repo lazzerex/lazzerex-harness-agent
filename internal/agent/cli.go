@@ -11,6 +11,7 @@ import (
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/trace"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
@@ -31,6 +32,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 			ag.Usage.Reset()
 			ag.Outputs.Clear()
 			ag.ResetWorkspaceContext()
+			ag.recordTrace(trace.Event{Type: trace.EventHistoryReset})
 		}
 		fmt.Fprintln(out, theme.Dim("Conversation history cleared."))
 		return nil, false
@@ -63,9 +65,12 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 			tokLabel = fmt.Sprintf("%d tokens", ctxTokens)
 		}
 		body := fmt.Sprintf("model: %s\nmode: %s\nsandbox: %s\nworkdir: %s\nmax_steps: %d\nturns: %d\ntool_calls: %d\nhistory_messages: %d (%s)\nusage: prompt=%d output=%d cached=%d\npruned_outputs: %d\nundo_checkpoints: %d\nsession_allow_rules: %d",
-			ag.ActiveModel(), ag.Policy.ActiveMode(), ag.Sandbox.ActiveBackend(), ag.Workdir, ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), tokLabel,
+			ui.SanitizeInline(ag.ActiveModel()), ag.Policy.ActiveMode(), ag.Sandbox.ActiveBackend(), ui.SanitizeInline(ag.Workdir), ag.MaxSteps, ag.Turns, ag.ToolCalls, len(history), tokLabel,
 			ag.Usage.TotalPromptTokens, ag.Usage.TotalOutputTokens, ag.Usage.TotalCachedTokens,
 			ag.Usage.PrunedOutputs, ag.Checkpoints.Len(), ag.Policy.AllowedCommandCount())
+		if ag.Trace != nil {
+			body += "\nsession_id: " + ag.Trace.SessionID()
+		}
 		fmt.Fprintln(out, ui.RenderOpenFrame("Status", body, theme.Cyan, theme))
 		return history, false
 
@@ -112,7 +117,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 			fmt.Fprintf(out, "%s %v\n", theme.Bold(theme.Red("Error:")), err)
 			return history, false
 		}
-		fmt.Fprintln(out, ui.RenderOpenFrame("Workspace: "+ag.Workdir, tree, theme.Cyan, theme))
+		fmt.Fprintln(out, ui.RenderOpenFrame("Workspace: "+ui.SanitizeInline(ag.Workdir), tree, theme.Cyan, theme))
 		return history, false
 
 	case "/undo":
@@ -127,6 +132,13 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 		}
 		fmt.Fprintln(out, summary)
 		return history, false
+
+	case "/sessions":
+		handleSessionsCommand(ag, out, theme)
+		return history, false
+
+	case "/resume":
+		return handleResumeCommand(ag, history, fields, out, theme), false
 
 	case "/compact":
 		if ag == nil || len(history) == 0 {
@@ -154,6 +166,77 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 		}
 		return history, false
 	}
+}
+
+func handleSessionsCommand(ag *Agent, out io.Writer, theme ui.Theme) {
+	if ag == nil || ag.Trace == nil {
+		fmt.Fprintln(out, theme.Dim("Session tracing is disabled."))
+		return
+	}
+	sessions, err := trace.ListSessions(ag.Trace.Dir(), 20)
+	if err != nil {
+		fmt.Fprintf(out, "%s %s\n", theme.Bold(theme.Red("Error:")), ui.SanitizeInline(err.Error()))
+		return
+	}
+	if len(sessions) == 0 {
+		fmt.Fprintln(out, theme.Dim("No recorded sessions."))
+		return
+	}
+	currentID := ag.Trace.SessionID()
+	lines := make([]string, 0, len(sessions))
+	for _, s := range sessions {
+		marker := "  "
+		if s.ID == currentID {
+			marker = theme.Cyan("▸ ")
+		}
+		line := fmt.Sprintf("%s%s  %d msgs", marker, theme.Bold(s.ID), s.Messages)
+		if s.Model != "" {
+			line += "  " + theme.Dim(ui.SanitizeInline(s.Model))
+		}
+		if s.Preview != "" {
+			line += "  " + ui.SanitizeInline(s.Preview)
+		}
+		lines = append(lines, line)
+	}
+	fmt.Fprintln(out, ui.RenderOpenFrame("Sessions", strings.Join(lines, "\n"), theme.Cyan, theme))
+	fmt.Fprintln(out, theme.Dim("Use /resume <session-id> to load a session."))
+}
+
+func handleResumeCommand(ag *Agent, history []llm.Message, fields []string, out io.Writer, theme ui.Theme) []llm.Message {
+	if ag == nil || ag.Trace == nil {
+		fmt.Fprintln(out, theme.Dim("Session tracing is disabled."))
+		return history
+	}
+	if len(fields) != 2 {
+		fmt.Fprintln(out, theme.Red("Usage: /resume <session-id>"))
+		return history
+	}
+	loaded, meta, err := trace.LoadSession(ag.Trace.Dir(), fields[1])
+	if err != nil {
+		fmt.Fprintf(out, "%s %s\n", theme.Bold(theme.Red("Error:")), ui.SanitizeInline(err.Error()))
+		return history
+	}
+	if err := ag.Trace.SwitchSession(meta.ID); err != nil {
+		fmt.Fprintf(out, "%s %s\n", theme.Bold(theme.Red("Error:")), ui.SanitizeInline(err.Error()))
+		return history
+	}
+	ag.Turns = meta.Turns
+	ag.ToolCalls = meta.ToolCalls
+	ag.Usage = SessionUsage{
+		LastPromptTokens:  meta.LastPromptTokens,
+		TotalPromptTokens: meta.TotalUsage.PromptTokens,
+		TotalOutputTokens: meta.TotalUsage.OutputTokens,
+		TotalCachedTokens: meta.TotalUsage.CachedTokens,
+		HasRealUsage:      meta.HasUsage,
+	}
+	if ag.Outputs != nil {
+		ag.Outputs.Clear()
+	}
+	if ag.Checkpoints != nil {
+		*ag.Checkpoints = CheckpointStack{}
+	}
+	fmt.Fprintf(out, "Resumed session %s (%d messages).\n", meta.ID, len(loaded))
+	return loaded
 }
 
 func handleModelCommand(ag *Agent, fields []string, in io.Reader, out io.Writer, theme ui.Theme, interactive bool) {
