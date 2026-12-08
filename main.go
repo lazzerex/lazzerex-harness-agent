@@ -34,7 +34,7 @@ func main() {
 	}
 
 	ctx := context.Background()
-	client, err := llm.NewClient(ctx, cfg.APIKey, cfg.Model)
+	client, err := llm.NewClient(ctx, cfg.APIKey, cfg.Models)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -44,6 +44,7 @@ func main() {
 		Generate:         client.Generate,
 		GetModel:         client.Model,
 		SetModel:         client.SetModel,
+		GetModels:        client.Models,
 		Model:            cfg.Model,
 		Workdir:          cfg.Workdir,
 		MaxSteps:         cfg.MaxSteps,
