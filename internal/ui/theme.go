@@ -209,6 +209,10 @@ func RenderBanner(out io.Writer, theme Theme, model, workdir, sandboxBackend str
 }
 
 func FormatStatusBar(theme Theme, meta PromptMeta, width int) string {
+	return FormatStatusBarWithHint(theme, meta, width, "Enter send · Ctrl+J newline · /help")
+}
+
+func FormatStatusBarWithHint(theme Theme, meta PromptMeta, width int, hint string) string {
 	turnWord := "turns"
 	if meta.Turns == 1 {
 		turnWord = "turn"
@@ -234,7 +238,10 @@ func FormatStatusBar(theme Theme, meta PromptMeta, width int) string {
 	if sandboxName == "off" {
 		sandboxStyled = theme.Yellow("sandbox: off")
 	}
-	rightFull := sandboxStyled + sep + theme.Dim("Enter send · Ctrl+J newline · /help")
+	rightFull := sandboxStyled
+	if hint != "" {
+		rightFull = sandboxStyled + sep + theme.Dim(hint)
+	}
 	rightShort := sandboxStyled + sep + theme.Dim("/help")
 
 	if width > 0 {
@@ -271,6 +278,18 @@ func FormatDurationShort(d time.Duration) string {
 		return fmt.Sprintf("%dms", d.Milliseconds())
 	}
 	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func FormatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	mins := int(d.Minutes())
+	secs := int(d.Seconds()) % 60
+	return fmt.Sprintf("%dm %02ds", mins, secs)
 }
 
 func SanitizeTerminal(text string) string {
