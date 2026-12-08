@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/trace"
 )
 
 type mockProvider struct {
@@ -821,6 +822,100 @@ func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
 	agentIdx := strings.Index(logged, "Agent: Handled after rotation.")
 	if rotIdx < 0 || agentIdx < 0 || rotIdx > agentIdx {
 		t.Fatalf("expected rotation notice before streamed Agent reply:\n%s", logged)
+	}
+}
+
+func TestSessionsAndResumeRoundTripWithRedaction(t *testing.T) {
+	workdir := t.TempDir()
+	traceDir := filepath.Join(t.TempDir(), "traces")
+	secret := "AIzaTraceSecret456"
+
+	rec1, err := trace.NewRecorder(traceDir, "sess-alpha", "model-a", workdir, secret)
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer rec1.Close()
+
+	var out1 bytes.Buffer
+	ag1 := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 5,
+		Model:    "model-a",
+		APIKey:   secret,
+		Trace:    rec1,
+		Provider: &mockProvider{
+			model: "model-a",
+			generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+				resp := textResponse("Saved reply " + secret)
+				resp.Usage = llm.Usage{PromptTokens: 40, OutputTokens: 10, TotalTokens: 50}
+				return resp, nil
+			},
+		},
+	}
+
+	if err := RunChatLoop(context.Background(), ag1, strings.NewReader("hello "+secret+"\n/sessions\n/exit\n"), &out1); err != nil {
+		t.Fatalf("RunChatLoop 1: %v", err)
+	}
+	if !strings.Contains(out1.String(), "sess-alpha") {
+		t.Fatalf("expected sess-alpha in /sessions output:\n%s", out1.String())
+	}
+
+	rawTrace, err := os.ReadFile(filepath.Join(traceDir, "sess-alpha.jsonl"))
+	if err != nil {
+		t.Fatalf("read trace file: %v", err)
+	}
+	if strings.Contains(string(rawTrace), secret) {
+		t.Fatalf("secret leaked in trace file:\n%s", string(rawTrace))
+	}
+
+	rec2, err := trace.NewRecorder(traceDir, "sess-beta", "model-a", workdir, secret)
+	if err != nil {
+		t.Fatalf("NewRecorder 2: %v", err)
+	}
+	defer rec2.Close()
+
+	var seenHistoryLen int
+	var out2 bytes.Buffer
+	ag2 := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 5,
+		Model:    "model-a",
+		APIKey:   secret,
+		Trace:    rec2,
+		Provider: &mockProvider{
+			model: "model-a",
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				seenHistoryLen = len(req.Messages)
+				return textResponse("Continued cleanly."), nil
+			},
+		},
+	}
+
+	script := "/resume ../escape\n/resume sess-alpha\nfollow up\n/exit\n"
+	if err := RunChatLoop(context.Background(), ag2, strings.NewReader(script), &out2); err != nil {
+		t.Fatalf("RunChatLoop 2: %v", err)
+	}
+	logged2 := out2.String()
+	for _, want := range []string{
+		"invalid session ID",
+		"Resumed session sess-alpha (2 messages).",
+		"Agent: Continued cleanly.",
+	} {
+		if !strings.Contains(logged2, want) {
+			t.Fatalf("output missing %q:\n%s", want, logged2)
+		}
+	}
+	if seenHistoryLen != 3 {
+		t.Fatalf("history len sent after /resume = %d, want 3 (2 resumed + 1 follow up)", seenHistoryLen)
+	}
+
+	_ = rec2.Close()
+	var warnOut bytes.Buffer
+	ag2.Out = &warnOut
+	ag2.recordTrace(trace.Event{Type: trace.EventHistoryReset})
+	ag2.recordTrace(trace.Event{Type: trace.EventHistoryReset})
+	if strings.Count(warnOut.String(), "trace write failed:") != 1 {
+		t.Fatalf("expected single trace write warning, got %q", warnOut.String())
 	}
 }
 
