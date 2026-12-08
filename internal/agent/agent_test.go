@@ -10,23 +10,59 @@ import (
 	"strings"
 	"testing"
 
-	"google.golang.org/genai"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 )
 
-func toolCallResponse(id, name string, args map[string]any) *genai.GenerateContentResponse {
-	return &genai.GenerateContentResponse{
-		Candidates: []*genai.Candidate{
-			{
-				Content: &genai.Content{
-					Role: genai.RoleModel,
-					Parts: []*genai.Part{
-						{
-							FunctionCall: &genai.FunctionCall{
-								ID:   id,
-								Name: name,
-								Args: args,
-							},
-						},
+type mockProvider struct {
+	model    string
+	models   []string
+	generate func(ctx context.Context, req llm.GenerateRequest) (*llm.Response, error)
+	stream   func(ctx context.Context, req llm.GenerateRequest, onEvent func(llm.StreamEvent)) (*llm.Response, error)
+}
+
+func (m *mockProvider) Model() string {
+	return m.model
+}
+
+func (m *mockProvider) Models() []string {
+	return m.models
+}
+
+func (m *mockProvider) SetModel(model string) {
+	m.model = model
+}
+
+func (m *mockProvider) Generate(ctx context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+	return m.generate(ctx, req)
+}
+
+func (m *mockProvider) GenerateStream(ctx context.Context, req llm.GenerateRequest, onEvent func(llm.StreamEvent)) (*llm.Response, error) {
+	if m.stream != nil {
+		return m.stream(ctx, req, onEvent)
+	}
+	resp, err := m.generate(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if onEvent != nil {
+		if text := resp.Text(); text != "" {
+			onEvent(llm.StreamEvent{TextDelta: text})
+		}
+		onEvent(llm.StreamEvent{Done: true, Response: resp})
+	}
+	return resp, nil
+}
+
+func toolCallResponse(id, name string, args map[string]any) *llm.Response {
+	return &llm.Response{
+		Message: llm.Message{
+			Role: llm.RoleModel,
+			Parts: []llm.Part{
+				{
+					ToolCall: &llm.ToolCall{
+						ID:   id,
+						Name: name,
+						Args: args,
 					},
 				},
 			},
@@ -34,26 +70,23 @@ func toolCallResponse(id, name string, args map[string]any) *genai.GenerateConte
 	}
 }
 
-func textResponse(text string) *genai.GenerateContentResponse {
-	return &genai.GenerateContentResponse{
-		Candidates: []*genai.Candidate{
-			{Content: genai.NewContentFromText(text, genai.RoleModel)},
-		},
+func textResponse(text string) *llm.Response {
+	return &llm.Response{
+		Message: llm.NewTextMessage(llm.RoleModel, text),
 	}
 }
 
-func lastToolOutput(t *testing.T, history []*genai.Content) (string, string) {
+func lastToolOutput(t *testing.T, history []llm.Message) (string, string) {
 	t.Helper()
 	if len(history) == 0 {
 		t.Fatal("empty history")
 	}
 	last := history[len(history)-1]
-	if len(last.Parts) == 0 || last.Parts[0].FunctionResponse == nil {
-		t.Fatalf("expected FunctionResponse in last history item, got %+v", last)
+	if len(last.Parts) == 0 || last.Parts[0].ToolResult == nil {
+		t.Fatalf("expected ToolResult in last history item, got %+v", last)
 	}
-	fr := last.Parts[0].FunctionResponse
-	out, _ := fr.Response["output"].(string)
-	return fr.ID, out
+	tr := last.Parts[0].ToolResult
+	return tr.ID, tr.Output
 }
 
 func TestAgentMultiStepFlowWithApprovedWrite(t *testing.T) {
@@ -69,33 +102,35 @@ func TestAgentMultiStepFlowWithApprovedWrite(t *testing.T) {
 		MaxSteps: 10,
 		Reader:   bufio.NewReader(strings.NewReader("y\n")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			if cfg == nil || len(cfg.Tools) != 1 || len(cfg.Tools[0].FunctionDeclarations) != 8 {
-				t.Fatalf("expected 8 tool declarations in config")
-			}
-			step++
-			switch step {
-			case 1:
-				return toolCallResponse("c1", "list_dir", map[string]any{}), nil
-			case 2:
-				id, res := lastToolOutput(t, history)
-				if id != "c1" || !strings.Contains(res, "main.py") {
-					t.Fatalf("unexpected list_dir result: id=%q out=%q", id, res)
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				if len(req.Tools) != 8 {
+					t.Fatalf("expected 8 tool declarations in request, got %d", len(req.Tools))
 				}
-				return toolCallResponse("c2", "read_file", map[string]any{"path": "main.py"}), nil
-			case 3:
-				id, res := lastToolOutput(t, history)
-				if id != "c2" || !strings.Contains(res, "print('hi')") {
-					t.Fatalf("unexpected read_file result: id=%q out=%q", id, res)
+				step++
+				switch step {
+				case 1:
+					return toolCallResponse("c1", "list_dir", map[string]any{}), nil
+				case 2:
+					id, res := lastToolOutput(t, req.Messages)
+					if id != "c1" || !strings.Contains(res, "main.py") {
+						t.Fatalf("unexpected list_dir result: id=%q out=%q", id, res)
+					}
+					return toolCallResponse("c2", "read_file", map[string]any{"path": "main.py"}), nil
+				case 3:
+					id, res := lastToolOutput(t, req.Messages)
+					if id != "c2" || !strings.Contains(res, "print('hi')") {
+						t.Fatalf("unexpected read_file result: id=%q out=%q", id, res)
+					}
+					return toolCallResponse("c3", "write_file", map[string]any{"path": "README.md", "content": "# Demo\n"}), nil
+				default:
+					id, res := lastToolOutput(t, req.Messages)
+					if id != "c3" || !strings.Contains(res, "Wrote") {
+						t.Fatalf("unexpected write_file result: id=%q out=%q", id, res)
+					}
+					return textResponse("Created README.md."), nil
 				}
-				return toolCallResponse("c3", "write_file", map[string]any{"path": "README.md", "content": "# Demo\n"}), nil
-			default:
-				id, res := lastToolOutput(t, history)
-				if id != "c3" || !strings.Contains(res, "Wrote") {
-					t.Fatalf("unexpected write_file result: id=%q out=%q", id, res)
-				}
-				return textResponse("Created README.md."), nil
-			}
+			},
 		},
 	}
 
@@ -128,24 +163,26 @@ func TestAgentSearchAndEditFileFlow(t *testing.T) {
 		MaxSteps: 10,
 		Reader:   bufio.NewReader(strings.NewReader("y\n")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			switch step {
-			case 1:
-				return toolCallResponse("s1", "search_files", map[string]any{"query": "old"}), nil
-			case 2:
-				id, res := lastToolOutput(t, history)
-				if id != "s1" || !strings.Contains(res, "main.py:1:") {
-					t.Fatalf("unexpected search_files result: id=%q out=%q", id, res)
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				switch step {
+				case 1:
+					return toolCallResponse("s1", "search_files", map[string]any{"query": "old"}), nil
+				case 2:
+					id, res := lastToolOutput(t, req.Messages)
+					if id != "s1" || !strings.Contains(res, "main.py:1:") {
+						t.Fatalf("unexpected search_files result: id=%q out=%q", id, res)
+					}
+					return toolCallResponse("e1", "edit_file", map[string]any{"path": "main.py", "old_text": "'old'", "new_text": "'new'"}), nil
+				default:
+					id, res := lastToolOutput(t, req.Messages)
+					if id != "e1" || !strings.Contains(res, "Edited main.py") {
+						t.Fatalf("unexpected edit_file result: id=%q out=%q", id, res)
+					}
+					return textResponse("Updated main.py."), nil
 				}
-				return toolCallResponse("e1", "edit_file", map[string]any{"path": "main.py", "old_text": "'old'", "new_text": "'new'"}), nil
-			default:
-				id, res := lastToolOutput(t, history)
-				if id != "e1" || !strings.Contains(res, "Edited main.py") {
-					t.Fatalf("unexpected edit_file result: id=%q out=%q", id, res)
-				}
-				return textResponse("Updated main.py."), nil
-			}
+			},
 		},
 	}
 
@@ -170,18 +207,20 @@ func TestAgentDeniedWriteAndCommandDoNotExecute(t *testing.T) {
 		MaxSteps: 10,
 		Reader:   bufio.NewReader(strings.NewReader("n\n\n")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			switch step {
-			case 1:
-				return toolCallResponse("w1", "write_file", map[string]any{"path": "nope.txt", "content": "bad"}), nil
-			case 2:
-				_, seenWriteResult = lastToolOutput(t, history)
-				return toolCallResponse("r1", "run_command", map[string]any{"command": "touch ran.txt"}), nil
-			default:
-				_, seenCmdResult = lastToolOutput(t, history)
-				return textResponse("Both actions were denied."), nil
-			}
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				switch step {
+				case 1:
+					return toolCallResponse("w1", "write_file", map[string]any{"path": "nope.txt", "content": "bad"}), nil
+				case 2:
+					_, seenWriteResult = lastToolOutput(t, req.Messages)
+					return toolCallResponse("r1", "run_command", map[string]any{"command": "touch ran.txt"}), nil
+				default:
+					_, seenCmdResult = lastToolOutput(t, req.Messages)
+					return textResponse("Both actions were denied."), nil
+				}
+			},
 		},
 	}
 
@@ -212,13 +251,15 @@ func TestAgentBlocksPathAttackBeforeApproval(t *testing.T) {
 		MaxSteps: 5,
 		Reader:   bufio.NewReader(strings.NewReader("y\n")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			if step == 1 {
-				return toolCallResponse("e1", "write_file", map[string]any{"path": "../escape.txt", "content": "pwn"}), nil
-			}
-			_, seenResult = lastToolOutput(t, history)
-			return textResponse("Cannot write outside workspace."), nil
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				if step == 1 {
+					return toolCallResponse("e1", "write_file", map[string]any{"path": "../escape.txt", "content": "pwn"}), nil
+				}
+				_, seenResult = lastToolOutput(t, req.Messages)
+				return textResponse("Cannot write outside workspace."), nil
+			},
 		},
 	}
 
@@ -241,9 +282,11 @@ func TestAgentMaxStepsExhausted(t *testing.T) {
 		MaxSteps: 2,
 		Reader:   bufio.NewReader(strings.NewReader("")),
 		Out:      &out,
-		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			calls++
-			return toolCallResponse("loop", "list_dir", map[string]any{"path": "."}), nil
+		Provider: &mockProvider{
+			generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+				calls++
+				return toolCallResponse("loop", "list_dir", map[string]any{"path": "."}), nil
+			},
 		},
 	}
 
@@ -267,12 +310,14 @@ func TestAgentAPIErrorDoesNotExitAndRedactsKey(t *testing.T) {
 		Workdir:  workdir,
 		MaxSteps: 5,
 		APIKey:   secret,
-		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			calls++
-			if calls == 1 {
-				return nil, errors.New("upstream failed with key=" + secret)
-			}
-			return textResponse("Recovered without leaking " + secret), nil
+		Provider: &mockProvider{
+			generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+				calls++
+				if calls == 1 {
+					return nil, errors.New("upstream failed with key=" + secret)
+				}
+				return textResponse("Recovered without leaking " + secret), nil
+			},
 		},
 	}
 
@@ -289,28 +334,94 @@ func TestAgentAPIErrorDoesNotExitAndRedactsKey(t *testing.T) {
 	}
 }
 
+func TestAgentStreamingDeltasSplitSecretAndMidStreamCancel(t *testing.T) {
+	secret := "AIzaSecretKey987"
+	workdir := t.TempDir()
+	turn := 0
+	var out bytes.Buffer
+
+	ag := &Agent{
+		Workdir:  workdir,
+		MaxSteps: 5,
+		APIKey:   secret,
+		Out:      &out,
+		Provider: &mockProvider{
+			stream: func(_ context.Context, _ llm.GenerateRequest, onEvent func(llm.StreamEvent)) (*llm.Response, error) {
+				turn++
+				switch turn {
+				case 1:
+					deltas := []string{"  \n", "Hello ", "token AIzaSe", "cretKey987 ", "\x1b[31mred\x1b[0m"}
+					for _, d := range deltas {
+						onEvent(llm.StreamEvent{TextDelta: d})
+					}
+					resp := textResponse(strings.Join(deltas, ""))
+					onEvent(llm.StreamEvent{Done: true, Response: resp})
+					return resp, nil
+				case 2:
+					onEvent(llm.StreamEvent{TextDelta: "Partial text AIzaSe"})
+					return nil, context.Canceled
+				default:
+					onEvent(llm.StreamEvent{TextDelta: "   \n\t "})
+					resp := textResponse("   \n\t ")
+					onEvent(llm.StreamEvent{Done: true, Response: resp})
+					return resp, nil
+				}
+			},
+		},
+	}
+
+	h1 := ag.RunTurn(context.Background(), nil, "stream one")
+	if len(h1) != 2 {
+		t.Fatalf("history len after turn 1 = %d, want 2", len(h1))
+	}
+
+	h2 := ag.RunTurn(context.Background(), h1, "cancel mid stream")
+	if len(h2) != len(h1) {
+		t.Fatalf("cancelled turn mutated history: got %d, want %d", len(h2), len(h1))
+	}
+
+	_ = ag.RunTurn(context.Background(), h2, "empty reply")
+
+	logged := out.String()
+	if strings.Contains(logged, secret) || strings.Contains(logged, "AIzaSe") {
+		t.Fatalf("secret or held prefix leaked in stream output:\n%s", logged)
+	}
+	if strings.Contains(logged, "\x1b[31m") {
+		t.Fatalf("raw ANSI escape leaked in stream output:\n%s", logged)
+	}
+	for _, want := range []string{
+		"Agent: Hello token [REDACTED] \\x1b[31mred\\x1b[0m\n",
+		"Agent: Partial text \nCancelled.\n",
+		"Agent: (empty response)\n",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("output missing %q:\n%q", want, logged)
+		}
+	}
+}
+
 func TestSlashCommandsInChatLoop(t *testing.T) {
 	workdir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(workdir, "demo.txt"), []byte("hi"), 0o644); err != nil {
 		t.Fatalf("write demo: %v", err)
 	}
 
-	currentModel := "model-a"
+	prov := &mockProvider{model: "model-a"}
 	calls := 0
+	prov.generate = func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+		calls++
+		if len(req.Tools) == 0 && req.SystemPrompt == "" {
+			return textResponse("- user greeted\n- demo.txt present"), nil
+		}
+		return textResponse("Hello!"), nil
+	}
+
 	var out bytes.Buffer
 	ag := &Agent{
 		Workdir:  workdir,
 		MaxSteps: 15,
-		Model:    currentModel,
-		GetModel: func() string { return currentModel },
-		SetModel: func(m string) { currentModel = m },
-		Generate: func(_ context.Context, _ []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			calls++
-			if cfg == nil {
-				return textResponse("- user greeted\n- demo.txt present"), nil
-			}
-			return textResponse("Hello!"), nil
-		},
+		Model:    "model-a",
+		Provider: prov,
 	}
 
 	script := strings.Join([]string{
@@ -347,8 +458,8 @@ func TestSlashCommandsInChatLoop(t *testing.T) {
 			t.Fatalf("output missing %q:\n%s", want, logged)
 		}
 	}
-	if currentModel != "model-b" {
-		t.Fatalf("model = %q, want model-b", currentModel)
+	if prov.model != "model-b" {
+		t.Fatalf("model = %q, want model-b", prov.model)
 	}
 	if calls != 2 {
 		t.Fatalf("generate calls = %d, want 2 (chat + compact)", calls)
@@ -363,12 +474,14 @@ func TestAgentCancelledTurnPrintsCancelledAndRecovers(t *testing.T) {
 	ag := &Agent{
 		Workdir:  workdir,
 		MaxSteps: 5,
-		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			calls++
-			if calls == 1 {
-				return nil, context.Canceled
-			}
-			return textResponse("Back online."), nil
+		Provider: &mockProvider{
+			generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+				calls++
+				if calls == 1 {
+					return nil, context.Canceled
+				}
+				return textResponse("Back online."), nil
+			},
 		},
 	}
 
@@ -411,32 +524,32 @@ func TestAgentReadFileRangeGlobAndWorkspaceContext(t *testing.T) {
 		MaxSteps: 6,
 		Reader:   bufio.NewReader(strings.NewReader("")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			if step == 1 {
-				if cfg != nil && cfg.SystemInstruction != nil && len(cfg.SystemInstruction.Parts) > 0 {
-					seenSys = cfg.SystemInstruction.Parts[0].Text
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				if step == 1 {
+					seenSys = req.SystemPrompt
+					return toolCallResponse("g1", "glob_files", map[string]any{"pattern": "*.py"}), nil
 				}
-				return toolCallResponse("g1", "glob_files", map[string]any{"pattern": "*.py"}), nil
-			}
-			if step == 2 {
-				_, res := lastToolOutput(t, history)
-				if res != "code.py" {
-					t.Fatalf("glob_files output = %q, want code.py", res)
+				if step == 2 {
+					_, res := lastToolOutput(t, req.Messages)
+					if res != "code.py" {
+						t.Fatalf("glob_files output = %q, want code.py", res)
+					}
+					return toolCallResponse("r1", "read_file", map[string]any{"path": "code.py", "start_line": float64(2), "end_line": float64(3)}), nil
 				}
-				return toolCallResponse("r1", "read_file", map[string]any{"path": "code.py", "start_line": float64(2), "end_line": float64(3)}), nil
-			}
-			_, res := lastToolOutput(t, history)
-			if res != "2: b = 2\n3: c = 3" {
-				t.Fatalf("sliced read_file output = %q", res)
-			}
-			resp := textResponse("Inspected lines 2-3.")
-			resp.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{
-				PromptTokenCount:     150,
-				CandidatesTokenCount: 25,
-				TotalTokenCount:      175,
-			}
-			return resp, nil
+				_, res := lastToolOutput(t, req.Messages)
+				if res != "2: b = 2\n3: c = 3" {
+					t.Fatalf("sliced read_file output = %q", res)
+				}
+				resp := textResponse("Inspected lines 2-3.")
+				resp.Usage = llm.Usage{
+					PromptTokens: 150,
+					OutputTokens: 25,
+					TotalTokens:  175,
+				}
+				return resp, nil
+			},
 		},
 	}
 
@@ -452,25 +565,28 @@ func TestAgentReadFileRangeGlobAndWorkspaceContext(t *testing.T) {
 
 func TestPruneHistoryStubsOldBulkyToolOutputs(t *testing.T) {
 	bigOutput := strings.Repeat("x", 1200)
-	history := []*genai.Content{
-		genai.NewContentFromText("turn 1", genai.RoleUser),
-		genai.NewContentFromParts([]*genai.Part{
-			{FunctionResponse: &genai.FunctionResponse{Name: "read_file", Response: map[string]any{"output": bigOutput}}},
-		}, genai.RoleUser),
+	history := []llm.Message{
+		llm.NewTextMessage(llm.RoleUser, "turn 1"),
+		{
+			Role: llm.RoleUser,
+			Parts: []llm.Part{
+				{ToolResult: &llm.ToolResult{Name: "read_file", Output: bigOutput}},
+			},
+		},
 	}
 	for i := 0; i < keepRecentMessages; i++ {
-		history = append(history, genai.NewContentFromText("recent", genai.RoleModel))
+		history = append(history, llm.NewTextMessage(llm.RoleModel, "recent"))
 	}
 
 	pruned, count := PruneHistory(history, 100, 500)
 	if count != 1 {
 		t.Fatalf("pruned count = %d, want 1", count)
 	}
-	got, _ := pruned[1].Parts[0].FunctionResponse.Response["output"].(string)
+	got := pruned[1].Parts[0].ToolResult.Output
 	if !strings.HasPrefix(got, "[pruned tool output: read_file,") {
 		t.Fatalf("expected pruned stub, got %q", got)
 	}
-	orig, _ := history[1].Parts[0].FunctionResponse.Response["output"].(string)
+	orig := history[1].Parts[0].ToolResult.Output
 	if orig != bigOutput {
 		t.Fatal("PruneHistory must not mutate input history slice")
 	}
@@ -487,16 +603,18 @@ func TestAgentUndoRevertsEditAndCreation(t *testing.T) {
 	ag := &Agent{
 		Workdir:  workdir,
 		MaxSteps: 6,
-		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			switch step {
-			case 1:
-				return toolCallResponse("e1", "edit_file", map[string]any{"path": "app.txt", "old_text": "v1", "new_text": "v2"}), nil
-			case 2:
-				return toolCallResponse("w1", "write_file", map[string]any{"path": "new.txt", "content": "fresh\n"}), nil
-			default:
-				return textResponse("Done."), nil
-			}
+		Provider: &mockProvider{
+			generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				switch step {
+				case 1:
+					return toolCallResponse("e1", "edit_file", map[string]any{"path": "app.txt", "old_text": "v1", "new_text": "v2"}), nil
+				case 2:
+					return toolCallResponse("w1", "write_file", map[string]any{"path": "new.txt", "content": "fresh\n"}), nil
+				default:
+					return textResponse("Done."), nil
+				}
+			},
 		},
 	}
 
@@ -533,26 +651,28 @@ func TestAgentPlanModeMasksSchemaAndBlocksForcedMutatingCalls(t *testing.T) {
 	ag := &Agent{
 		Workdir:  workdir,
 		MaxSteps: 8,
-		Generate: func(_ context.Context, history []*genai.Content, cfg *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			switch step {
-			case 1:
-				for _, decl := range cfg.Tools[0].FunctionDeclarations {
-					planToolNames = append(planToolNames, decl.Name)
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				switch step {
+				case 1:
+					for _, decl := range req.Tools {
+						planToolNames = append(planToolNames, decl.Name)
+					}
+					return toolCallResponse("r1", "read_file", map[string]any{"path": "note.txt"}), nil
+				case 2:
+					return toolCallResponse("w1", "write_file", map[string]any{"path": "blocked.txt", "content": "nope"}), nil
+				case 3:
+					_, seenWriteErr = lastToolOutput(t, req.Messages)
+					return toolCallResponse("c1", "run_command", map[string]any{"command": "touch ran.txt"}), nil
+				case 4:
+					_, seenCmdErr = lastToolOutput(t, req.Messages)
+					return textResponse("Planned safely."), nil
+				default:
+					askToolCount = len(req.Tools)
+					return textResponse("Back in ask mode."), nil
 				}
-				return toolCallResponse("r1", "read_file", map[string]any{"path": "note.txt"}), nil
-			case 2:
-				return toolCallResponse("w1", "write_file", map[string]any{"path": "blocked.txt", "content": "nope"}), nil
-			case 3:
-				_, seenWriteErr = lastToolOutput(t, history)
-				return toolCallResponse("c1", "run_command", map[string]any{"command": "touch ran.txt"}), nil
-			case 4:
-				_, seenCmdErr = lastToolOutput(t, history)
-				return textResponse("Planned safely."), nil
-			default:
-				askToolCount = len(cfg.Tools[0].FunctionDeclarations)
-				return textResponse("Back in ask mode."), nil
-			}
+			},
 		},
 	}
 
@@ -602,23 +722,25 @@ func TestAgentCommandSessionAllowRulesAndRiskyRejection(t *testing.T) {
 		MaxSteps: 8,
 		Reader:   bufio.NewReader(strings.NewReader("a\nn\na\n")),
 		Out:      &out,
-		Generate: func(_ context.Context, history []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			step++
-			switch step {
-			case 1:
-				return toolCallResponse("c1", "run_command", map[string]any{"command": "echo ok"}), nil
-			case 2:
-				return toolCallResponse("c2", "run_command", map[string]any{"command": "  echo ok  "}), nil
-			case 3:
-				_, secondRes = lastToolOutput(t, history)
-				return toolCallResponse("c3", "run_command", map[string]any{"command": "echo ok && touch pwned"}), nil
-			case 4:
-				_, chainedRes = lastToolOutput(t, history)
-				return toolCallResponse("c4", "run_command", map[string]any{"command": "sudo rm -rf /tmp/never"}), nil
-			default:
-				_, riskyRes = lastToolOutput(t, history)
-				return textResponse("Done."), nil
-			}
+		Provider: &mockProvider{
+			generate: func(_ context.Context, req llm.GenerateRequest) (*llm.Response, error) {
+				step++
+				switch step {
+				case 1:
+					return toolCallResponse("c1", "run_command", map[string]any{"command": "echo ok"}), nil
+				case 2:
+					return toolCallResponse("c2", "run_command", map[string]any{"command": "  echo ok  "}), nil
+				case 3:
+					_, secondRes = lastToolOutput(t, req.Messages)
+					return toolCallResponse("c3", "run_command", map[string]any{"command": "echo ok && touch pwned"}), nil
+				case 4:
+					_, chainedRes = lastToolOutput(t, req.Messages)
+					return toolCallResponse("c4", "run_command", map[string]any{"command": "sudo rm -rf /tmp/never"}), nil
+				default:
+					_, riskyRes = lastToolOutput(t, req.Messages)
+					return textResponse("Done."), nil
+				}
+			},
 		},
 	}
 
@@ -646,21 +768,21 @@ func TestAgentCommandSessionAllowRulesAndRiskyRejection(t *testing.T) {
 
 func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
 	workdir := t.TempDir()
-	currentModel := "model-c"
-	pool := []string{"model-a", "model-b", "model-c", "model-d"}
+	prov := &mockProvider{
+		model:  "model-c",
+		models: []string{"model-a", "model-b", "model-c", "model-d"},
+	}
+	prov.generate = func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+		prov.model = "model-c"
+		return textResponse("Handled after rotation."), nil
+	}
 
 	var out bytes.Buffer
 	ag := &Agent{
-		Workdir:   workdir,
-		MaxSteps:  5,
-		Model:     currentModel,
-		GetModel:  func() string { return currentModel },
-		SetModel:  func(m string) { currentModel = m },
-		GetModels: func() []string { return pool },
-		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-			currentModel = "model-c"
-			return textResponse("Handled after rotation."), nil
-		},
+		Workdir:  workdir,
+		MaxSteps: 5,
+		Model:    prov.model,
+		Provider: prov,
 	}
 
 	script := strings.Join([]string{
@@ -695,6 +817,11 @@ func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
 	if ag.ActiveModel() != "model-c" {
 		t.Fatalf("active model = %q, want model-c", ag.ActiveModel())
 	}
+	rotIdx := strings.Index(logged, "Model rotated: model-b -> model-c")
+	agentIdx := strings.Index(logged, "Agent: Handled after rotation.")
+	if rotIdx < 0 || agentIdx < 0 || rotIdx > agentIdx {
+		t.Fatalf("expected rotation notice before streamed Agent reply:\n%s", logged)
+	}
 }
 
 func BenchmarkAgentTurnMockedTools(b *testing.B) {
@@ -715,16 +842,18 @@ func BenchmarkAgentTurnMockedTools(b *testing.B) {
 			MaxSteps: 10,
 			Reader:   bufio.NewReader(strings.NewReader("")),
 			Out:      &out,
-			Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-				step++
-				switch step {
-				case 1:
-					return toolCallResponse("c1", "list_dir", map[string]any{"path": "."}), nil
-				case 2:
-					return toolCallResponse("c2", "read_file", map[string]any{"path": "main.py"}), nil
-				default:
-					return textResponse("Done."), nil
-				}
+			Provider: &mockProvider{
+				generate: func(_ context.Context, _ llm.GenerateRequest) (*llm.Response, error) {
+					step++
+					switch step {
+					case 1:
+						return toolCallResponse("c1", "list_dir", map[string]any{"path": "."}), nil
+					case 2:
+						return toolCallResponse("c2", "read_file", map[string]any{"path": "main.py"}), nil
+					default:
+						return textResponse("Done."), nil
+					}
+				},
 			},
 		}
 		_ = ag.RunTurn(ctx, nil, "inspect workspace")
