@@ -8,6 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white" alt="Go 1.27" />
   <img src="https://img.shields.io/badge/Gemini-API-8E75B2?logo=googlegemini&logoColor=white" alt="Gemini API" />
+  <img src="https://img.shields.io/badge/Bubble%20Tea-v2-FF5F87?logo=gnubash&logoColor=white" alt="Bubble Tea v2" />
   <img src="https://img.shields.io/badge/Platform-Linux-FCC624?logo=linux&logoColor=black" alt="Linux" />
 </p>
 
@@ -26,11 +27,13 @@
 
 `lazzerex-harness-agent` is a terminal coding agent written in Go against a
 provider-agnostic `internal/llm` layer backed by the official Gemini SDK
-(`google.golang.org/genai`). It exists to make the mechanics of a coding-agent
-harness visible and small enough to read in one sitting: the turn loop, live
-token streaming, function calling, workspace confinement, Linux command
-sandboxing, diff previews, approval gates, JSONL session traces, and an
-automated evaluation harness.
+(`google.golang.org/genai`), with an inline terminal UI built on the Charm v2
+stack (`charm.land/bubbletea/v2`, `charm.land/bubbles/v2`,
+`charm.land/lipgloss/v2`, `charm.land/glamour/v2`). It exists to make the
+mechanics of a coding-agent harness visible and small enough to read in one
+sitting: the turn loop, live token streaming, function calling, workspace
+confinement, Linux command sandboxing, diff previews, approval gates, JSONL
+session traces, and an automated evaluation harness.
 
 Everything runs sequentially with a single working directory (`./workspace` by
 default). Read-only inspection tools run automatically; any tool that modifies
@@ -40,10 +43,10 @@ confirmation before executing.
 ## Architecture
 
 ```text
-User prompt (interactive TTY with / autocomplete and history)
+User prompt (inline Bubble Tea v2 multi-line composer with / autocomplete and history)
   -> Agent turn loop (bounded by AGENT_MAX_STEPS, auto-pruned context budget)
        -> llm.Provider streaming call (Gemini pool rotation + 429/503 retries, Ctrl+C cancels)
-       -> text deltas -> stream sanitized tokens live to terminal
+       -> text deltas -> stream sanitized word-wrapped tokens live to terminal
        -> tool calls:
             auto tools (list_dir, read_file, glob_files, search_files, read_output)
               -> execute inside os.OpenRoot confinement (large outputs shunted by ID)
@@ -65,7 +68,7 @@ main.go                  CLI entrypoint: sandbox helper, config, provider, trace
 internal/
   agent/
     agent.go             turn loop, /compact, token accounting, trace hooks
-    stream.go            live sanitized stream printer with split-secret holdback
+    stream.go            live sanitized word-wrapping stream printer with split-secret holdback
     cli.go               interactive session loop and slash commands
     context.go           real usage tracking, stale tool-output pruning, workspace context
     dispatch.go          tool dispatch, approval gates, output shunting, trace logging
@@ -91,12 +94,14 @@ internal/
     trace.go             0o600 redacted JSONL session recorder and security validators
     store.go             validated session loader and lightweight session list scanner
   ui/
-    theme.go             TTY-aware ANSI theme, Unicode boxes, terminal sanitization
+    theme.go             TTY-aware ANSI theme, Unicode boxes, status bar, terminal sanitization
+    composer.go          Bubble Tea v2 inline multi-line input composer, paste, editing, / menu
+    wrap.go              grapheme-safe word wrapper with hyphenated forced mid-word breaks
     diff.go              bounded LCS line-numbered unified diff
     spinner.go           Braille thinking/command spinner on TTY
     approval.go          y/n and y/n/a prompts defaulting to N
     picker.go            interactive raw-TTY arrow-key model selector
-    prompt.go            raw-TTY line editor with live / suggestions and history
+    prompt.go            slash command matching, display-width helpers, non-TTY fallback
 eval/
   suite.go               isolated temp-dir evaluation runner and scorecard formatter
   tasks.go               6 benchmark and safety fixture tasks with offline mock providers
@@ -135,10 +140,14 @@ Dockerfile               multi-stage Debian container for non-Linux hosts
 | `/clear`, `/reset` | Clear conversation history and counters |
 | `/exit`, `/quit` | Exit |
 
-In an interactive terminal, typing `/` opens live command suggestions (`Tab` or
-`Right` completes, `Up`/`Down` selects or navigates prompt history). Pressing
-`Ctrl+C` while a response is streaming or a command is running cancels the
-current turn cleanly without exiting the CLI.
+In an interactive terminal, the inline composer soft-wraps long lines and grows
+up to 8 visible rows (scrolling internally for longer drafts), handles bracketed
+multi-line paste without submitting, and supports standard editing keys
+(`Home`/`End`, `Ctrl+A`/`E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`) and Unicode/IME
+input. Press `Enter` to send, `Ctrl+J` / `Alt+Enter` / `Shift+Enter` to insert a
+newline, and `/` for live filtered command suggestions (`Tab` completes,
+`Up`/`Down` selects or browses session history). Pressing `Ctrl+C` clears a
+non-empty draft or cancels an active turn without exiting the CLI.
 
 ## Running
 
@@ -190,11 +199,12 @@ Expected startup output:
 │ model     <model>                                                      │
 │ workdir   ./workspace                                                  │
 │ steps     15  ·  sandbox: bwrap  ·  mode: ask                          │
-│ commands: /help  /status  /mode  /model  /compact  /undo  /tree  /exit │
+│ commands: /help  /model  /mode  /sessions  /undo  /compact  /exit      │
 ╰────────────────────────────────────────────────────────────────────────╯
-
-./workspace · <model> · 0 turns · ~0 tok
-❯
+────────────────────────────────────────────────────────────────────────────────
+❯ Message…
+────────────────────────────────────────────────────────────────────────────────
+ask · <model> · ./workspace · 0 turns · ~0 tok  bwrap · Enter send · Ctrl+J newline · /help
 ```
 
 ## Configuration
