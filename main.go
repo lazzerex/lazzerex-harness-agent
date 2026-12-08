@@ -41,10 +41,7 @@ func main() {
 	}
 
 	ag := &agent.Agent{
-		Generate:         client.Generate,
-		GetModel:         client.Model,
-		SetModel:         client.SetModel,
-		GetModels:        client.Models,
+		Provider:         client,
 		Model:            cfg.Model,
 		Workdir:          cfg.Workdir,
 		MaxSteps:         cfg.MaxSteps,
