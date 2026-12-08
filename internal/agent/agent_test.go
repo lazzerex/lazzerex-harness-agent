@@ -644,6 +644,59 @@ func TestAgentCommandSessionAllowRulesAndRiskyRejection(t *testing.T) {
 	}
 }
 
+func TestSlashModelPickerRotateAndAutoRotationNotice(t *testing.T) {
+	workdir := t.TempDir()
+	currentModel := "model-c"
+	pool := []string{"model-a", "model-b", "model-c", "model-d"}
+
+	var out bytes.Buffer
+	ag := &Agent{
+		Workdir:   workdir,
+		MaxSteps:  5,
+		Model:     currentModel,
+		GetModel:  func() string { return currentModel },
+		SetModel:  func(m string) { currentModel = m },
+		GetModels: func() []string { return pool },
+		Generate: func(_ context.Context, _ []*genai.Content, _ *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+			currentModel = "model-c"
+			return textResponse("Handled after rotation."), nil
+		},
+	}
+
+	script := strings.Join([]string{
+		"/model",
+		"/model 1",
+		"/model next",
+		"/model 99",
+		"/model ../escape",
+		"/model bad/path",
+		"hello",
+		"/exit",
+	}, "\n") + "\n"
+
+	if err := RunChatLoop(context.Background(), ag, strings.NewReader(script), &out); err != nil {
+		t.Fatalf("RunChatLoop: %v", err)
+	}
+	logged := out.String()
+	for _, want := range []string{
+		"1. model-a",
+		"4. model-d",
+		"Model switched to: model-a",
+		"Model switched to: model-b",
+		"Usage: /model [1-4|name|next]",
+		"invalid model name",
+		"Model rotated: model-b -> model-c",
+		"Agent: Handled after rotation.",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("output missing %q:\n%s", want, logged)
+		}
+	}
+	if ag.ActiveModel() != "model-c" {
+		t.Fatalf("active model = %q, want model-c", ag.ActiveModel())
+	}
+}
+
 func BenchmarkAgentTurnMockedTools(b *testing.B) {
 	root := b.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "main.py"), []byte("print('hello')\n"), 0o644); err != nil {
