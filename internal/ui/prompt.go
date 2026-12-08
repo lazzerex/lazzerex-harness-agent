@@ -26,6 +26,8 @@ var SlashCommands = []SlashCommand{
 	{Name: "/mode", Args: " [ask|plan]", Desc: "Show or switch permission mode (ask or plan)"},
 	{Name: "/model", Args: " [#|name|next]", Desc: "Choose, switch, or rotate Gemini model"},
 	{Name: "/compact", Desc: "Summarize conversation history to free context"},
+	{Name: "/sessions", Desc: "List recorded session traces"},
+	{Name: "/resume", Args: " <id>", Desc: "Resume a recorded session by ID"},
 	{Name: "/undo", Desc: "Revert the last approved file write or edit"},
 	{Name: "/tree", Desc: "Show working directory tree"},
 	{Name: "/clear", Desc: "Clear conversation history"},
