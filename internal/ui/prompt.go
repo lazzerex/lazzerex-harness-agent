@@ -24,7 +24,7 @@ var SlashCommands = []SlashCommand{
 	{Name: "/help", Desc: "Show commands and tools"},
 	{Name: "/status", Desc: "Show session stats, model, workdir, and context tokens"},
 	{Name: "/mode", Args: " [ask|plan]", Desc: "Show or switch permission mode (ask or plan)"},
-	{Name: "/model", Args: " [name]", Desc: "Show or switch active Gemini model"},
+	{Name: "/model", Args: " [#|name|next]", Desc: "Choose, switch, or rotate Gemini model"},
 	{Name: "/compact", Desc: "Summarize conversation history to free context"},
 	{Name: "/undo", Desc: "Revert the last approved file write or edit"},
 	{Name: "/tree", Desc: "Show working directory tree"},
@@ -145,6 +145,12 @@ func isTerminalFile(w any) (*os.File, bool) {
 		return nil, false
 	}
 	return file, (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func IsInteractiveTerminal(in io.Reader, out io.Writer) bool {
+	_, inTTY := isTerminalFile(in)
+	_, outTTY := isTerminalFile(out)
+	return inTTY && outTTY && os.Getenv("TERM") != "dumb"
 }
 
 func ReadPromptLine(in io.Reader, reader *bufio.Reader, out io.Writer, theme Theme, promptHistory []string) (string, bool, error) {
