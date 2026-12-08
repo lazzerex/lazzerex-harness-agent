@@ -1,8 +1,10 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"net/http"
 	"strings"
 	"testing"
@@ -17,16 +19,12 @@ func TestGenerateWithRetryBackoffThenSucceeds(t *testing.T) {
 
 	resp, err := generateWithRetry(
 		context.Background(),
-		func(context.Context) (*genai.GenerateContentResponse, error) {
+		func(context.Context) (*Response, error) {
 			attempts++
 			if attempts <= 2 {
 				return nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED"}
 			}
-			return &genai.GenerateContentResponse{
-				Candidates: []*genai.Candidate{
-					{Content: genai.NewContentFromText("ok", genai.RoleModel)},
-				},
-			}, nil
+			return &Response{Message: NewTextMessage(RoleModel, "ok")}, nil
 		},
 		func(_ context.Context, d time.Duration) error {
 			delays = append(delays, d)
@@ -54,7 +52,7 @@ func TestGenerateWithRetryExhausted(t *testing.T) {
 
 	_, err := generateWithRetry(
 		context.Background(),
-		func(context.Context) (*genai.GenerateContentResponse, error) {
+		func(context.Context) (*Response, error) {
 			attempts++
 			return nil, genai.APIError{Code: http.StatusTooManyRequests, Message: "quota exceeded"}
 		},
@@ -89,7 +87,7 @@ func TestGenerateWithRetryDoesNotRetryNonRateLimitError(t *testing.T) {
 
 	_, err := generateWithRetry(
 		context.Background(),
-		func(context.Context) (*genai.GenerateContentResponse, error) {
+		func(context.Context) (*Response, error) {
 			attempts++
 			return nil, genai.APIError{Code: http.StatusBadRequest, Message: "invalid request"}
 		},
@@ -115,16 +113,12 @@ func TestGenerateWithRetry503ThenSucceeds(t *testing.T) {
 
 	resp, err := generateWithRetry(
 		context.Background(),
-		func(context.Context) (*genai.GenerateContentResponse, error) {
+		func(context.Context) (*Response, error) {
 			attempts++
 			if attempts == 1 {
 				return nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE"}
 			}
-			return &genai.GenerateContentResponse{
-				Candidates: []*genai.Candidate{
-					{Content: genai.NewContentFromText("recovered", genai.RoleModel)},
-				},
-			}, nil
+			return &Response{Message: NewTextMessage(RoleModel, "recovered")}, nil
 		},
 		func(_ context.Context, d time.Duration) error {
 			delays = append(delays, d)
@@ -148,7 +142,7 @@ func TestGenerateWithRetryCancelsDuringBackoff(t *testing.T) {
 
 	_, err := generateWithRetry(
 		ctx,
-		func(context.Context) (*genai.GenerateContentResponse, error) {
+		func(context.Context) (*Response, error) {
 			attempts++
 			cancel()
 			return nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED"}
@@ -174,19 +168,203 @@ func TestRedactSecretRemovesKey(t *testing.T) {
 	}
 }
 
-func TestResponseContentSetsModelRole(t *testing.T) {
-	resp := &genai.GenerateContentResponse{
+func TestFromGenaiResponseAndRoundTripConversion(t *testing.T) {
+	sig := []byte{0x01, 0x02, 0x03}
+	raw := &genai.GenerateContentResponse{
 		Candidates: []*genai.Candidate{
-			{Content: &genai.Content{Parts: []*genai.Part{{Text: "hello"}}}},
+			{
+				Content: &genai.Content{
+					Parts: []*genai.Part{
+						{Text: "thinking...", Thought: true, ThoughtSignature: sig},
+						{Text: "hello"},
+						{
+							FunctionCall: &genai.FunctionCall{
+								ID:   "call-1",
+								Name: "read_file",
+								Args: map[string]any{"path": "a.go"},
+							},
+							ThoughtSignature: sig,
+						},
+					},
+				},
+			},
+		},
+		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:     10,
+			CandidatesTokenCount: 5,
+			TotalTokenCount:      15,
 		},
 	}
 
-	content := ResponseContent(resp)
-	if content == nil {
-		t.Fatal("expected non-nil content")
+	resp := fromGenaiResponse(raw)
+	if resp.Message.Role != RoleModel {
+		t.Fatalf("role = %q, want %q", resp.Message.Role, RoleModel)
 	}
-	if content.Role != genai.RoleModel {
-		t.Fatalf("role = %q, want %q", content.Role, genai.RoleModel)
+	if resp.Text() != "hello" {
+		t.Fatalf("Text() = %q, want hello (thought text must be excluded)", resp.Text())
+	}
+	calls := resp.ToolCalls()
+	if len(calls) != 1 || calls[0].Name != "read_file" || calls[0].ID != "call-1" {
+		t.Fatalf("unexpected ToolCalls: %+v", calls)
+	}
+	if !bytes.Equal(resp.Message.Parts[2].ThoughtSignature, sig) {
+		t.Fatalf("ThoughtSignature lost on ToolCall part")
+	}
+
+	contents := toGenaiContents([]Message{
+		NewTextMessage(RoleUser, "hi"),
+		resp.Message,
+		{
+			Role: RoleUser,
+			Parts: []Part{{
+				ToolResult: &ToolResult{ID: "call-1", Name: "read_file", Output: "1: pkg"},
+			}},
+		},
+	})
+	if len(contents) != 3 {
+		t.Fatalf("contents len = %d, want 3", len(contents))
+	}
+	if !bytes.Equal(contents[1].Parts[2].ThoughtSignature, sig) {
+		t.Fatalf("ThoughtSignature not preserved in toGenaiContents")
+	}
+	if contents[2].Parts[0].FunctionResponse == nil || contents[2].Parts[0].FunctionResponse.Response["output"] != "1: pkg" {
+		t.Fatalf("unexpected FunctionResponse: %+v", contents[2].Parts[0].FunctionResponse)
+	}
+
+	cfg := toGenaiConfig(GenerateRequest{
+		SystemPrompt: "be helpful",
+		Tools: []ToolDef{{
+			Name:        "read_file",
+			Description: "read a file",
+			Parameters: map[string]ParamDef{
+				"path":       {Type: ParamString, Description: "file path"},
+				"start_line": {Type: ParamInteger, Description: "start line"},
+			},
+			Required: []string{"path"},
+		}},
+	})
+	if cfg == nil || cfg.SystemInstruction == nil || len(cfg.Tools) != 1 || len(cfg.Tools[0].FunctionDeclarations) != 1 {
+		t.Fatalf("unexpected genai config: %+v", cfg)
+	}
+	decl := cfg.Tools[0].FunctionDeclarations[0]
+	if decl.Parameters.Properties["start_line"].Type != genai.TypeInteger {
+		t.Fatalf("start_line type = %v, want TypeInteger", decl.Parameters.Properties["start_line"].Type)
+	}
+}
+
+func TestConsumeStreamMergesTextSkipsThoughtAndCapturesUsage(t *testing.T) {
+	sig := []byte("sig-bytes")
+	chunks := []*genai.GenerateContentResponse{
+		{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Parts: []*genai.Part{
+					{Text: "hidden thought", Thought: true, ThoughtSignature: sig},
+				}},
+			}},
+		},
+		{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Parts: []*genai.Part{{Text: "Hello, "}}},
+			}},
+		},
+		{
+			Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Parts: []*genai.Part{{Text: "world!"}}},
+			}},
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     50,
+				CandidatesTokenCount: 12,
+				TotalTokenCount:      62,
+			},
+		},
+	}
+
+	seq := func(yield func(*genai.GenerateContentResponse, error) bool) {
+		for _, c := range chunks {
+			if !yield(c, nil) {
+				return
+			}
+		}
+	}
+
+	var deltas []string
+	var doneResp *Response
+	resp, emitted, err := consumeStream(seq, func(ev StreamEvent) {
+		if ev.TextDelta != "" {
+			deltas = append(deltas, ev.TextDelta)
+		}
+		if ev.Done {
+			doneResp = ev.Response
+		}
+	})
+	if err != nil {
+		t.Fatalf("consumeStream error: %v", err)
+	}
+	if !emitted {
+		t.Fatal("expected emitted = true")
+	}
+	if len(deltas) != 2 || deltas[0] != "Hello, " || deltas[1] != "world!" {
+		t.Fatalf("deltas = %v, want [Hello,  world!]", deltas)
+	}
+	if resp.Text() != "Hello, world!" {
+		t.Fatalf("resp.Text() = %q, want Hello, world!", resp.Text())
+	}
+	if len(resp.Message.Parts) != 2 {
+		t.Fatalf("parts len = %d, want 2 (1 thought + 1 merged text)", len(resp.Message.Parts))
+	}
+	if !resp.Message.Parts[0].Thought || !bytes.Equal(resp.Message.Parts[0].ThoughtSignature, sig) {
+		t.Fatalf("thought part corrupted: %+v", resp.Message.Parts[0])
+	}
+	if resp.Usage.PromptTokens != 50 || resp.Usage.OutputTokens != 12 {
+		t.Fatalf("usage = %+v, want prompt=50 output=12", resp.Usage)
+	}
+	if doneResp != resp {
+		t.Fatal("expected Done event to carry final Response")
+	}
+}
+
+func TestStreamPartialErrorBlocksRotation(t *testing.T) {
+	pool := []string{"m1", "m2"}
+	calls := 0
+
+	_, _, err := generateWithModelRotation(
+		context.Background(),
+		"m1",
+		pool,
+		func(_ context.Context, _ string) (*Response, error) {
+			calls++
+			seq := iter.Seq2[*genai.GenerateContentResponse, error](func(yield func(*genai.GenerateContentResponse, error) bool) {
+				if !yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{Content: genai.NewContentFromText("partial ", genai.RoleModel)}},
+				}, nil) {
+					return
+				}
+				yield(nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE"})
+			})
+			resp, emitted, err := consumeStream(seq, nil)
+			if err != nil {
+				if emitted {
+					return nil, streamPartialError{err: err}
+				}
+				return nil, err
+			}
+			return resp, nil
+		},
+		func(context.Context, time.Duration) error {
+			t.Fatal("must not sleep after partial stream failure")
+			return nil
+		},
+	)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (must not rotate after emitting chunks)", calls)
+	}
+	c := &Client{models: pool}
+	formatted := c.formatError(err)
+	if !strings.Contains(formatted.Error(), "temporarily unavailable") {
+		t.Fatalf("unexpected formatted error: %v", formatted)
 	}
 }
 
@@ -264,7 +442,7 @@ func TestGenerateWithModelRotationSwitchesOnRateLimit(t *testing.T) {
 		context.Background(),
 		"model-b",
 		pool,
-		func(_ context.Context, model string) (*genai.GenerateContentResponse, error) {
+		func(_ context.Context, model string) (*Response, error) {
 			tried = append(tried, model)
 			switch model {
 			case "model-b":
@@ -272,11 +450,7 @@ func TestGenerateWithModelRotationSwitchesOnRateLimit(t *testing.T) {
 			case "model-c":
 				return nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE"}
 			default:
-				return &genai.GenerateContentResponse{
-					Candidates: []*genai.Candidate{
-						{Content: genai.NewContentFromText("rotated ok", genai.RoleModel)},
-					},
-				}, nil
+				return &Response{Message: NewTextMessage(RoleModel, "rotated ok")}, nil
 			}
 		},
 		func(context.Context, time.Duration) error {
@@ -316,7 +490,7 @@ func TestGenerateWithModelRotationExhaustsPoolAndDoesNotRotateOnBadRequest(t *te
 		context.Background(),
 		"m1",
 		pool,
-		func(_ context.Context, model string) (*genai.GenerateContentResponse, error) {
+		func(_ context.Context, model string) (*Response, error) {
 			tried = append(tried, model)
 			return nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED"}
 		},
@@ -337,7 +511,7 @@ func TestGenerateWithModelRotationExhaustsPoolAndDoesNotRotateOnBadRequest(t *te
 		context.Background(),
 		"m1",
 		pool,
-		func(_ context.Context, _ string) (*genai.GenerateContentResponse, error) {
+		func(_ context.Context, _ string) (*Response, error) {
 			badCalls++
 			return nil, genai.APIError{Code: http.StatusBadRequest, Message: "bad input"}
 		},
