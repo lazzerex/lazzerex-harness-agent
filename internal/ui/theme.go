@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -20,8 +22,40 @@ const (
 	ansiMagenta = "\033[35m"
 	ansiCyan    = "\033[36m"
 
-	frameMinWidth = 54
+	frameMinWidth    = 54
+	minComposerWidth = 40
+	maxComposerWidth = 120
+	defComposerWidth = 80
 )
+
+type PromptMeta struct {
+	Model       string
+	Workdir     string
+	Mode        string
+	Sandbox     string
+	Turns       int
+	Tokens      int
+	ExactTokens bool
+}
+
+func TerminalWidth(out io.Writer) int {
+	file, ok := out.(*os.File)
+	if !ok {
+		return defComposerWidth
+	}
+	ws, err := unix.IoctlGetWinsize(int(file.Fd()), unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 {
+		return defComposerWidth
+	}
+	w := int(ws.Col)
+	if w < minComposerWidth {
+		return minComposerWidth
+	}
+	if w > maxComposerWidth {
+		return maxComposerWidth
+	}
+	return w
+}
 
 type Theme struct {
 	Color bool
@@ -74,11 +108,53 @@ func VisibleWidth(s string) int {
 			i += 2
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		width++
+		r, size := utf8.DecodeRuneInString(s[i:])
+		width += runeDisplayWidth(r)
 		i += size
 	}
 	return width
+}
+
+func TruncateVisible(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if VisibleWidth(s) <= maxWidth {
+		return s
+	}
+	var b strings.Builder
+	width := 0
+	inEscape := false
+	hasANSI := false
+	for i := 0; i < len(s); {
+		if inEscape {
+			b.WriteByte(s[i])
+			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
+				inEscape = false
+			}
+			i++
+			continue
+		}
+		if s[i] == '\033' && i+1 < len(s) && s[i+1] == '[' {
+			inEscape = true
+			hasANSI = true
+			b.WriteString("\033[")
+			i += 2
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		rw := runeDisplayWidth(r)
+		if width+rw > maxWidth {
+			break
+		}
+		b.WriteString(s[i : i+size])
+		width += rw
+		i += size
+	}
+	if hasANSI {
+		b.WriteString(ansiReset)
+	}
+	return b.String()
 }
 
 func RenderBox(title string, rows []string, border func(string) string, theme Theme) string {
@@ -127,23 +203,64 @@ func RenderBanner(out io.Writer, theme Theme, model, workdir, sandboxBackend str
 		fmt.Sprintf("%s  %s", theme.Dim("model   "), theme.Bold(SanitizeInline(model))),
 		fmt.Sprintf("%s  %s", theme.Dim("workdir "), SanitizeInline(workdir)),
 		fmt.Sprintf("%s  %d  %s %s  %s %s", theme.Dim("steps   "), maxSteps, theme.Dim("·  sandbox:"), sandboxLabel, theme.Dim("·  mode:"), theme.Cyan("ask")),
-		theme.Dim("commands: /help  /status  /mode  /model  /compact  /undo  /tree  /exit"),
+		theme.Dim("commands: /help  /model  /mode  /sessions  /undo  /compact  /exit"),
 	}
 	fmt.Fprintln(out, RenderBox("lazzerex-harness", rows, theme.Cyan, theme))
 }
 
-func RenderPrompt(out io.Writer, theme Theme, model, workdir, mode string, turns, tokens int, exactTokens bool) {
+func FormatStatusBar(theme Theme, meta PromptMeta, width int) string {
 	turnWord := "turns"
-	if turns == 1 {
+	if meta.Turns == 1 {
 		turnWord = "turn"
 	}
-	tokDisplay := fmt.Sprintf("~%d tok", tokens)
-	if exactTokens {
-		tokDisplay = fmt.Sprintf("%d tok", tokens)
+	tokDisplay := fmt.Sprintf("~%d tok", meta.Tokens)
+	if meta.ExactTokens {
+		tokDisplay = fmt.Sprintf("%d tok", meta.Tokens)
 	}
-	status := fmt.Sprintf("%s · %s · %d %s · %s", SanitizeInline(workdir), SanitizeInline(model), turns, turnWord, tokDisplay)
+	modeBadge := theme.Dim("ask")
+	if meta.Mode == "plan" {
+		modeBadge = theme.Bold(theme.Cyan("[plan]"))
+	}
+	sep := theme.Dim(" · ")
+	left := modeBadge + sep +
+		theme.Bold(SanitizeInline(meta.Model)) + sep +
+		theme.Dim(fmt.Sprintf("%s · %d %s · %s", SanitizeInline(meta.Workdir), meta.Turns, turnWord, tokDisplay))
+
+	sandboxName := SanitizeInline(meta.Sandbox)
+	if sandboxName == "" {
+		sandboxName = "off"
+	}
+	sandboxStyled := theme.Dim(sandboxName)
+	if sandboxName == "off" {
+		sandboxStyled = theme.Yellow("sandbox: off")
+	}
+	rightFull := sandboxStyled + sep + theme.Dim("Enter send · Ctrl+J newline · /help")
+	rightShort := sandboxStyled + sep + theme.Dim("/help")
+
+	if width > 0 {
+		if gap := width - VisibleWidth(left) - VisibleWidth(rightFull); gap >= 2 {
+			return left + strings.Repeat(" ", gap) + rightFull
+		}
+		if gap := width - VisibleWidth(left) - VisibleWidth(rightShort); gap >= 2 {
+			return left + strings.Repeat(" ", gap) + rightShort
+		}
+		return TruncateVisible(left, width)
+	}
+	return left
+}
+
+func RenderPrompt(out io.Writer, theme Theme, meta PromptMeta) {
+	turnWord := "turns"
+	if meta.Turns == 1 {
+		turnWord = "turn"
+	}
+	tokDisplay := fmt.Sprintf("~%d tok", meta.Tokens)
+	if meta.ExactTokens {
+		tokDisplay = fmt.Sprintf("%d tok", meta.Tokens)
+	}
+	status := fmt.Sprintf("%s · %s · %d %s · %s", SanitizeInline(meta.Workdir), SanitizeInline(meta.Model), meta.Turns, turnWord, tokDisplay)
 	prefix := ""
-	if mode == "plan" {
+	if meta.Mode == "plan" {
 		prefix = theme.Bold(theme.Cyan("[plan]")) + " "
 	}
 	fmt.Fprintf(out, "\n%s%s\n%s", prefix, theme.Dim(status), theme.Bold(theme.Cyan("❯ ")))
