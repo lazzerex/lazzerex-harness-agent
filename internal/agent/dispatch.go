@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/tools"
 	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
-	"google.golang.org/genai"
 )
 
 func (a *Agent) logToolResult(icon, label, result string, err error, elapsed time.Duration) string {
@@ -76,7 +76,7 @@ func (a *Agent) runCommandTool(ctx context.Context, label, command, proposal str
 	return a.logToolResult(a.Theme.Green("✔"), label, res, err, time.Since(start))
 }
 
-func (a *Agent) handleToolCall(ctx context.Context, call *genai.FunctionCall) string {
+func (a *Agent) handleToolCall(ctx context.Context, call llm.ToolCall) string {
 	if !a.Policy.IsToolAllowed(call.Name) {
 		fmt.Fprintf(a.Out, "%s %s %s\n", a.Theme.Red("✖"), ui.SanitizeInline(call.Name), a.Theme.Red("· blocked (plan mode)"))
 		return fmt.Sprintf("ERROR: tool %q is disabled in plan mode (read-only)", call.Name)
