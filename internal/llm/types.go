@@ -21,28 +21,28 @@ const (
 )
 
 type Message struct {
-	Role  Role
-	Parts []Part
+	Role  Role   `json:"role"`
+	Parts []Part `json:"parts"`
 }
 
 type Part struct {
-	Text             string
-	Thought          bool
-	ThoughtSignature []byte
-	ToolCall         *ToolCall
-	ToolResult       *ToolResult
+	Text             string      `json:"text,omitempty"`
+	Thought          bool        `json:"thought,omitempty"`
+	ThoughtSignature []byte      `json:"thought_signature,omitempty"`
+	ToolCall         *ToolCall   `json:"tool_call,omitempty"`
+	ToolResult       *ToolResult `json:"tool_result,omitempty"`
 }
 
 type ToolCall struct {
-	ID   string
-	Name string
-	Args map[string]any
+	ID   string         `json:"id,omitempty"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args,omitempty"`
 }
 
 type ToolResult struct {
-	ID     string
-	Name   string
-	Output string
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name"`
+	Output string `json:"output"`
 }
 
 type ParamType string
@@ -71,10 +71,10 @@ type GenerateRequest struct {
 }
 
 type Usage struct {
-	PromptTokens int
-	OutputTokens int
-	CachedTokens int
-	TotalTokens  int
+	PromptTokens int `json:"prompt_tokens,omitempty"`
+	OutputTokens int `json:"output_tokens,omitempty"`
+	CachedTokens int `json:"cached_tokens,omitempty"`
+	TotalTokens  int `json:"total_tokens,omitempty"`
 }
 
 type Response struct {
