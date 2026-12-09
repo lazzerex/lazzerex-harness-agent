@@ -41,15 +41,15 @@ func (s *tuiSink) OnToolStart(tool, _ string) {
 }
 
 func (s *tuiSink) OnToolResult(ev ToolResultEvent) {
-	s.emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: FormatToolResultLine(s.theme, ev)})
+	tb := toUIToolBlock(ev)
+	s.emit(ui.AppEvent{Kind: ui.AppEventToolResult, Tool: &tb})
 }
 
 func (s *tuiSink) OnNotice(level NoticeLevel, text string) {
-	line := FormatNoticeLine(s.theme, level, text)
-	if line == "" {
+	if text == "" {
 		return
 	}
-	s.emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: line})
+	s.emit(ui.AppEvent{Kind: ui.AppEventNotice, Notice: toUINoticeLevel(level), Text: text})
 }
 
 func (s *tuiSink) OnError(err error) {
@@ -147,14 +147,14 @@ func runInteractiveModelPicker(ctx context.Context, ag *Agent, theme ui.Theme, e
 	select {
 	case err := <-done:
 		if err != nil {
-			emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %v", theme.Red("Error:"), err)})
+			emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %s", theme.Red("Error:"), ui.SanitizeInline(err.Error()))})
 			return
 		}
 	case <-ctx.Done():
 		return
 	}
 	if pickErr != nil {
-		emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %v", theme.Red("Error:"), pickErr)})
+		emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %s", theme.Red("Error:"), ui.SanitizeInline(pickErr.Error()))})
 		return
 	}
 	if changed {
