@@ -248,7 +248,7 @@ func handleModelCommand(ag *Agent, fields []string, in io.Reader, out io.Writer,
 		if interactive && len(models) > 0 {
 			chosen, changed, err := ui.SelectModelInteractive(in, out, theme, models, ag.ActiveModel())
 			if err != nil {
-				fmt.Fprintf(out, "%s %v\n", theme.Red("Error:"), err)
+				fmt.Fprintf(out, "%s %s\n", theme.Red("Error:"), ui.SanitizeInline(err.Error()))
 				return
 			}
 			if changed {
