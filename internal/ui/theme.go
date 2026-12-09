@@ -92,6 +92,58 @@ func (t Theme) Blue(text string) string    { return t.paint(ansiBlue, text) }
 func (t Theme) Magenta(text string) string { return t.paint(ansiMagenta, text) }
 func (t Theme) Cyan(text string) string    { return t.paint(ansiCyan, text) }
 
+func StripOSC(s string) string {
+	if !strings.Contains(s, "\033]") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\033' && i+1 < len(s) && s[i+1] == ']' {
+			i += 2
+			for i < len(s) {
+				if s[i] == '\x07' {
+					i++
+					break
+				}
+				if s[i] == '\033' && i+1 < len(s) && s[i+1] == '\\' {
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func StripANSI(s string) string {
+	s = StripOSC(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	inEscape := false
+	for i := 0; i < len(s); {
+		if inEscape {
+			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
+				inEscape = false
+			}
+			i++
+			continue
+		}
+		if s[i] == '\033' && i+1 < len(s) && s[i+1] == '[' {
+			inEscape = true
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func VisibleWidth(s string) int {
 	width := 0
 	inEscape := false
