@@ -255,3 +255,28 @@ func TestAppModelResizeInIdleAndRunningAndElapsedFormat(t *testing.T) {
 		t.Fatalf("running view rule did not resize to 96 cols:\n%s", m.View().Content)
 	}
 }
+
+func TestAppModelStreamBufCapAndShutdownWait(t *testing.T) {
+	m := NewAppModel(context.Background(), Theme{Color: false}, PromptMeta{Model: "m1", Workdir: "."}, 80, nil)
+	defer close(m.stopCh)
+
+	chunk := strings.Repeat("a", 64*1024)
+	for i := 0; i < 20; i++ {
+		m.appendStream(chunk)
+	}
+	if len(m.streamBuf) != maxStreamBufBytes {
+		t.Fatalf("streamBuf len = %d, want cap %d", len(m.streamBuf), maxStreamBufBytes)
+	}
+
+	m.turnWG.Add(1)
+	finished := false
+	go func() {
+		defer m.turnWG.Done()
+		time.Sleep(15 * time.Millisecond)
+		finished = true
+	}()
+	waitTurnShutdown(m.turnWG, time.Second)
+	if !finished {
+		t.Fatal("waitTurnShutdown returned before turn goroutine completed")
+	}
+}
