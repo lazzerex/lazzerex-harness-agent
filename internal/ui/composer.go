@@ -328,15 +328,15 @@ func (m ComposerModel) RenderBox(showSlashMenu bool, statusHint string) (string,
 	if showSlashMenu {
 		if matches := m.slashMatches(); len(matches) > 0 {
 			b.WriteString(m.renderSlashMenu(matches))
-		} else {
-			b.WriteByte('\n')
-			b.WriteString(FormatStatusBarWithHint(m.theme, m.meta, m.width, statusHint))
+			return m.finishRenderBox(b.String())
 		}
-	} else {
-		b.WriteByte('\n')
-		b.WriteString(FormatStatusBarWithHint(m.theme, m.meta, m.width, statusHint))
 	}
+	b.WriteByte('\n')
+	b.WriteString(FormatStatusBarWithHint(m.theme, m.meta, m.width, statusHint))
+	return m.finishRenderBox(b.String())
+}
 
+func (m ComposerModel) finishRenderBox(content string) (string, *tea.Cursor) {
 	var cur *tea.Cursor
 	if m.ta.Focused() {
 		if c := m.ta.Cursor(); c != nil {
@@ -344,7 +344,7 @@ func (m ComposerModel) RenderBox(showSlashMenu bool, statusHint string) (string,
 			cur = c
 		}
 	}
-	return b.String(), cur
+	return content, cur
 }
 
 func (m ComposerModel) View() tea.View {
@@ -389,19 +389,7 @@ func (m ComposerModel) renderSlashMenu(matches []SlashCommand) string {
 }
 
 func FormatSubmittedPrompt(theme Theme, text string, width int) string {
-	clean := strings.TrimSpace(SanitizeTerminal(strings.ReplaceAll(text, "\r\n", "\n")))
-	if clean == "" {
-		return ""
-	}
-	wrapWidth := max(20, ClampComposerWidth(width)-2)
-	wrapped := WrapText(clean, wrapWidth)
-	lines := strings.Split(wrapped, "\n")
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n%s %s", theme.Bold(theme.Cyan("❯")), theme.Bold(lines[0]))
-	for _, line := range lines[1:] {
-		fmt.Fprintf(&b, "\n  %s", theme.Bold(line))
-	}
-	return b.String()
+	return FormatUserTurn(theme, text, width)
 }
 
 func printSubmittedPrompt(out io.Writer, theme Theme, text string) {
