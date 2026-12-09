@@ -147,28 +147,7 @@ func (s *plainSink) OnToolResult(ev ToolResultEvent) {
 	if s.out == nil {
 		return
 	}
-	fmt.Fprintln(s.out, FormatToolResultLine(s.theme, ev))
-}
-
-func FormatNoticeLine(theme ui.Theme, level NoticeLevel, text string) string {
-	if text == "" {
-		return ""
-	}
-	safe := ui.SanitizeInline(text)
-	switch level {
-	case NoticeWarn:
-		if strings.HasPrefix(safe, "Model rotated:") {
-			return "  " + theme.Yellow(safe)
-		}
-		if strings.HasPrefix(safe, "trace write failed:") {
-			return fmt.Sprintf("%s %s", theme.Yellow("Warning:"), safe)
-		}
-		return theme.Yellow(safe)
-	case NoticeDim:
-		return theme.Dim(safe)
-	default:
-		return safe
-	}
+	fmt.Fprintln(s.out, ui.FormatToolBlock(s.theme, toUIToolBlock(ev)))
 }
 
 func (s *plainSink) OnNotice(level NoticeLevel, text string) {
@@ -176,7 +155,7 @@ func (s *plainSink) OnNotice(level NoticeLevel, text string) {
 	if s.out == nil || text == "" {
 		return
 	}
-	fmt.Fprintln(s.out, FormatNoticeLine(s.theme, level, text))
+	fmt.Fprintln(s.out, ui.FormatNotice(s.theme, toUINoticeLevel(level), text))
 }
 
 func (s *plainSink) OnError(err error) {
@@ -184,8 +163,7 @@ func (s *plainSink) OnError(err error) {
 	if s.out == nil || err == nil {
 		return
 	}
-	safeErr := ui.SanitizeTerminal(err.Error())
-	fmt.Fprintf(s.out, "%s %s\n", s.theme.Bold(s.theme.Red("Error:")), safeErr)
+	fmt.Fprintln(s.out, ui.FormatError(s.theme, err.Error()))
 }
 
 func (s *plainSink) OnCancelled() {
@@ -193,7 +171,7 @@ func (s *plainSink) OnCancelled() {
 	if s.out == nil {
 		return
 	}
-	fmt.Fprintln(s.out, s.theme.Yellow("Cancelled."))
+	fmt.Fprintln(s.out, ui.FormatCancelled(s.theme))
 }
 
 func (s *plainSink) RequestApproval(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
@@ -222,28 +200,43 @@ func (s *plainSink) RequestApproval(_ context.Context, req ApprovalRequest) (App
 	return ApprovalDenied, nil
 }
 
-func FormatToolResultLine(theme ui.Theme, ev ToolResultEvent) string {
-	toolName := ui.SanitizeInline(ev.Tool)
-	label := theme.Bold(toolName)
-	if ev.Status == ToolBlocked && ev.Target == "" {
-		label = toolName
-	}
-	if ev.Target != "" {
-		label += " " + ev.Target
-	}
-	dur := ui.FormatDurationShort(ev.Elapsed)
+func toUIToolBlock(ev ToolResultEvent) ui.ToolBlock {
+	var status ui.ToolStatus
 	switch ev.Status {
-	case ToolBlocked:
-		return fmt.Sprintf("  %s %s %s", theme.Red("✖"), label, theme.Red("· "+ev.Summary))
-	case ToolDenied:
-		return fmt.Sprintf("  %s %s %s", theme.Yellow("○"), label, theme.Dim("· denied"))
-	case ToolSessionAllow:
-		return fmt.Sprintf("  %s %s %s", theme.Cyan("●"), label, theme.Dim("· session allow"))
-	case ToolError:
-		return fmt.Sprintf("  %s %s %s", theme.Red("✖"), label, theme.Dim("· error ("+dur+")"))
 	case ToolApproved:
-		return fmt.Sprintf("  %s %s %s", theme.Green("✔"), label, theme.Dim(fmt.Sprintf("· %s (%s)", ev.Summary, dur)))
+		status = ui.ToolApproved
+	case ToolSessionAllow:
+		status = ui.ToolSessionAllow
+	case ToolDenied:
+		status = ui.ToolDenied
+	case ToolBlocked:
+		status = ui.ToolBlocked
+	case ToolError:
+		status = ui.ToolError
 	default:
-		return fmt.Sprintf("  %s %s %s", theme.Cyan("●"), label, theme.Dim(fmt.Sprintf("· %s (%s)", ev.Summary, dur)))
+		status = ui.ToolAuto
+	}
+	errText := ""
+	if ev.Err != nil {
+		errText = ev.Err.Error()
+	}
+	return ui.ToolBlock{
+		Tool:    ev.Tool,
+		Target:  ev.Target,
+		Status:  status,
+		Summary: ev.Summary,
+		Elapsed: ev.Elapsed,
+		ErrText: errText,
+	}
+}
+
+func toUINoticeLevel(level NoticeLevel) ui.NoticeLevel {
+	switch level {
+	case NoticeWarn:
+		return ui.NoticeWarn
+	case NoticeDim:
+		return ui.NoticeDim
+	default:
+		return ui.NoticeInfo
 	}
 }
