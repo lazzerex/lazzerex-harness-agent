@@ -3,15 +3,15 @@ module github.com/lazzerex/lazzerex-harness-agent
 go 1.27.0
 
 require (
+	charm.land/bubbles/v2 v2.2.2
+	charm.land/bubbletea/v2 v2.2.0
+	charm.land/glamour/v2 v2.1.0
+	charm.land/lipgloss/v2 v2.1.1
 	golang.org/x/sys v0.48.0
 	google.golang.org/genai v1.80.0
 )
 
 require (
-	charm.land/bubbles/v2 v2.2.2 // indirect
-	charm.land/bubbletea/v2 v2.2.0 // indirect
-	charm.land/glamour/v2 v2.1.0 // indirect
-	charm.land/lipgloss/v2 v2.1.1 // indirect
 	cloud.google.com/go v0.116.0 // indirect
 	cloud.google.com/go/auth v0.18.2 // indirect
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
