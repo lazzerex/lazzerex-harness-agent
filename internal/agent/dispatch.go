@@ -30,12 +30,13 @@ func (a *Agent) recordToolTrace(tool, decision string, dur time.Duration, err er
 func (a *Agent) emitToolResult(tool, target string, status ToolStatus, result string, err error, elapsed time.Duration) string {
 	sink := a.getSink()
 	if err != nil {
+		safeErr := llm.RedactSecret(err, a.APIKey)
 		sink.OnToolResult(ToolResultEvent{
 			Tool:    tool,
 			Target:  target,
 			Status:  ToolError,
 			Elapsed: elapsed,
-			Err:     err,
+			Err:     safeErr,
 		})
 		return "ERROR: " + err.Error()
 	}
