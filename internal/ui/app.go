@@ -2,9 +2,9 @@ package ui
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/spinner"
@@ -14,6 +14,8 @@ import (
 
 const (
 	elapsedTickInterval = 100 * time.Millisecond
+	shutdownWaitTimeout = 2 * time.Second
+	maxStreamBufBytes   = 1 << 20
 	defaultTermHeight   = 24
 	idlePlaceholder     = "Message…"
 	runningPlaceholder  = "Working… (input blocked)"
@@ -35,6 +37,8 @@ const (
 	AppEventTextDelta
 	AppEventTextEnd
 	AppEventTextFallback
+	AppEventToolResult
+	AppEventNotice
 	AppEventPrint
 	AppEventError
 	AppEventCancelled
@@ -46,6 +50,8 @@ type AppEvent struct {
 	Kind       AppEventKind
 	Text       string
 	EmptyReply bool
+	Tool       *ToolBlock
+	Notice     NoticeLevel
 	Meta       PromptMeta
 	ShouldExit bool
 	ExecFn     func(in io.Reader, out io.Writer) error
@@ -68,17 +74,6 @@ type execFinishedMsg struct {
 	runID int
 }
 
-type funcExecCommand struct {
-	fn  func(in io.Reader, out io.Writer) error
-	in  io.Reader
-	out io.Writer
-}
-
-func (c *funcExecCommand) Run() error            { return c.fn(c.in, c.out) }
-func (c *funcExecCommand) SetStdin(r io.Reader)  { c.in = r }
-func (c *funcExecCommand) SetStdout(w io.Writer) { c.out = w }
-func (c *funcExecCommand) SetStderr(io.Writer)   {}
-
 type AppModel struct {
 	ctx           context.Context
 	state         AppState
@@ -91,13 +86,14 @@ type AppModel struct {
 	status        string
 	runStart      time.Time
 	elapsed       time.Duration
-	streamBuf     string
+	streamBuf     []byte
 	cancelPending bool
 	execActive    bool
 	exitHint      bool
 	quitting      bool
 	runSeq        int
 	turnCancel    context.CancelFunc
+	turnWG        *sync.WaitGroup
 	eventCh       chan AppEvent
 	stopCh        chan struct{}
 	onSubmit      AppSubmitFunc
@@ -125,6 +121,7 @@ func NewAppModel(ctx context.Context, theme Theme, meta PromptMeta, width int, o
 		meta:       meta,
 		width:      w,
 		termHeight: defaultTermHeight,
+		turnWG:     &sync.WaitGroup{},
 		stopCh:     make(chan struct{}),
 		onSubmit:   onSubmit,
 	}
@@ -137,10 +134,33 @@ func (m AppModel) Quitting() bool       { return m.quitting }
 func (m AppModel) Status() string       { return m.status }
 func (m AppModel) InputValue() string   { return m.composer.Value() }
 func (m AppModel) Width() int           { return m.width }
-func (m AppModel) StreamBuffer() string { return m.streamBuf }
+func (m AppModel) StreamBuffer() string { return string(m.streamBuf) }
 
 func (m AppModel) Init() tea.Cmd {
 	return nil
+}
+
+func (m *AppModel) appendStream(delta string) {
+	if delta == "" {
+		return
+	}
+	rem := maxStreamBufBytes - len(m.streamBuf)
+	if rem <= 0 {
+		return
+	}
+	if len(delta) > rem {
+		delta = delta[:rem]
+	}
+	m.streamBuf = append(m.streamBuf, delta...)
+}
+
+func (m *AppModel) takeStream() string {
+	if len(m.streamBuf) == 0 {
+		return ""
+	}
+	s := string(m.streamBuf)
+	m.streamBuf = nil
+	return s
 }
 
 func elapsedTickCmd(runID int) tea.Cmd {
@@ -172,7 +192,7 @@ func (m *AppModel) startTurn(input string) tea.Cmd {
 	m.status = "Thinking…"
 	m.runStart = time.Now()
 	m.elapsed = 0
-	m.streamBuf = ""
+	m.streamBuf = nil
 	m.cancelPending = false
 	m.exitHint = false
 	m.runSeq++
@@ -186,8 +206,15 @@ func (m *AppModel) startTurn(input string) tea.Cmd {
 	stopCh := m.stopCh
 	onSubmit := m.onSubmit
 	fallbackMeta := m.meta
+	wg := m.turnWG
 
+	if wg != nil {
+		wg.Add(1)
+	}
 	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
 		emit := func(ev AppEvent) {
 			select {
 			case eventCh <- ev:
@@ -206,7 +233,7 @@ func (m *AppModel) startTurn(input string) tea.Cmd {
 		})
 	}()
 
-	submitted := FormatSubmittedPrompt(m.theme, input, m.width)
+	submitted := FormatUserTurn(m.theme, input, m.width)
 	var eventLoop tea.Cmd
 	if submitted != "" {
 		eventLoop = tea.Sequence(tea.Println(submitted), waitForEventCmd(runID, eventCh))
@@ -348,20 +375,31 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 		return m, nextEvent
 
 	case AppEventTextDelta:
-		m.streamBuf += ev.Text
+		m.appendStream(ev.Text)
 		return m, nextEvent
 
 	case AppEventTextEnd:
-		if m.streamBuf == "" {
+		text := m.takeStream()
+		if text == "" {
 			return m, nextEvent
 		}
-		formatted := formatAssistantReply(m.theme, m.streamBuf, false, m.width)
-		m.streamBuf = ""
-		return m, tea.Sequence(tea.Println(formatted), nextEvent)
+		return m, tea.Sequence(tea.Println(FormatAssistantTurn(m.theme, text, false, m.width)), nextEvent)
 
 	case AppEventTextFallback:
-		formatted := formatAssistantReply(m.theme, ev.Text, ev.EmptyReply, m.width)
-		return m, tea.Sequence(tea.Println(formatted), nextEvent)
+		return m, tea.Sequence(tea.Println(FormatAssistantTurn(m.theme, ev.Text, ev.EmptyReply, m.width)), nextEvent)
+
+	case AppEventToolResult:
+		if ev.Tool == nil {
+			return m, nextEvent
+		}
+		return m, tea.Sequence(tea.Println(FormatToolBlock(m.theme, *ev.Tool)), nextEvent)
+
+	case AppEventNotice:
+		line := FormatNotice(m.theme, ev.Notice, ev.Text)
+		if line == "" {
+			return m, nextEvent
+		}
+		return m, tea.Sequence(tea.Println(line), nextEvent)
 
 	case AppEventPrint:
 		line := strings.TrimRight(ev.Text, "\n")
@@ -372,20 +410,23 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 
 	case AppEventError:
 		var lines []string
-		if m.streamBuf != "" {
-			lines = append(lines, formatAssistantReply(m.theme, m.streamBuf, false, m.width))
-			m.streamBuf = ""
+		if partial := m.takeStream(); partial != "" {
+			lines = append(lines, FormatAssistantLive(m.theme, partial, m.width))
 		}
-		lines = append(lines, fmt.Sprintf("%s %s", m.theme.Bold(m.theme.Red("Error:")), SanitizeTerminal(ev.Text)))
+		if errLine := FormatError(m.theme, ev.Text); errLine != "" {
+			lines = append(lines, errLine)
+		}
+		if len(lines) == 0 {
+			return m, nextEvent
+		}
 		return m, tea.Sequence(tea.Println(strings.Join(lines, "\n")), nextEvent)
 
 	case AppEventCancelled:
 		var lines []string
-		if m.streamBuf != "" {
-			lines = append(lines, formatAssistantReply(m.theme, m.streamBuf, false, m.width))
-			m.streamBuf = ""
+		if partial := m.takeStream(); partial != "" {
+			lines = append(lines, FormatAssistantLive(m.theme, partial, m.width))
 		}
-		lines = append(lines, m.theme.Yellow("Cancelled."))
+		lines = append(lines, FormatCancelled(m.theme))
 		return m, tea.Sequence(tea.Println(strings.Join(lines, "\n")), nextEvent)
 
 	case AppEventExec:
@@ -396,144 +437,47 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 			}
 			return execFinishedMsg{runID: msg.runID}
 		})
-		if m.streamBuf != "" {
-			formatted := formatAssistantReply(m.theme, m.streamBuf, false, m.width)
-			m.streamBuf = ""
-			return m, tea.Sequence(tea.Println(formatted), execCmd)
+		if partial := m.takeStream(); partial != "" {
+			return m, tea.Sequence(tea.Println(FormatAssistantTurn(m.theme, partial, false, m.width)), execCmd)
 		}
 		return m, execCmd
 
 	case AppEventTurnDone:
-		if m.turnCancel != nil {
-			m.turnCancel()
-			m.turnCancel = nil
-		}
-		m.eventCh = nil
-		if ev.Meta.Model != "" || ev.Meta.Workdir != "" || ev.Meta.Mode != "" {
-			m.meta = ev.Meta
-			m.composer.SetMeta(ev.Meta)
-		}
-		var leftover string
-		if m.streamBuf != "" {
-			leftover = formatAssistantReply(m.theme, m.streamBuf, false, m.width)
-			m.streamBuf = ""
-		}
-		if ev.ShouldExit {
-			m.quitting = true
-			if leftover != "" {
-				return m, tea.Sequence(tea.Println(leftover), tea.Quit)
-			}
-			return m, tea.Quit
-		}
-		m.state = StateIdle
-		m.cancelPending = false
-		m.execActive = false
-		m.status = ""
-		m.composer.SetPlaceholder(idlePlaceholder)
-		m.composer.Focus()
-		if leftover != "" {
-			return m, tea.Println(leftover)
-		}
-		return m, nil
+		return m.finishTurn(ev)
 	}
 
 	return m, nextEvent
 }
 
-func (m AppModel) renderRunningHeader() string {
-	var parts []string
-	if m.streamBuf != "" {
-		rendered := formatAssistantReply(m.theme, m.streamBuf, false, m.width)
-		lines := strings.Split(rendered, "\n")
-		maxLines := max(4, m.termHeight-10)
-		if len(lines) > maxLines {
-			lines = append([]string{m.theme.Dim("…")}, lines[len(lines)-maxLines:]...)
+func (m AppModel) finishTurn(ev AppEvent) (tea.Model, tea.Cmd) {
+	if m.turnCancel != nil {
+		m.turnCancel()
+		m.turnCancel = nil
+	}
+	m.eventCh = nil
+	if ev.Meta.Model != "" || ev.Meta.Workdir != "" || ev.Meta.Mode != "" {
+		m.meta = ev.Meta
+		m.composer.SetMeta(ev.Meta)
+	}
+	var leftover string
+	if partial := m.takeStream(); partial != "" {
+		leftover = FormatAssistantTurn(m.theme, partial, false, m.width)
+	}
+	if ev.ShouldExit {
+		m.quitting = true
+		if leftover != "" {
+			return m, tea.Sequence(tea.Println(leftover), tea.Quit)
 		}
-		parts = append(parts, strings.Join(lines, "\n"))
+		return m, tea.Quit
 	}
-
-	statusText := m.status
-	if statusText == "" {
-		statusText = "Thinking…"
+	m.state = StateIdle
+	m.cancelPending = false
+	m.execActive = false
+	m.status = ""
+	m.composer.SetPlaceholder(idlePlaceholder)
+	m.composer.Focus()
+	if leftover != "" {
+		return m, tea.Println(leftover)
 	}
-	var spinLine string
-	if m.cancelPending {
-		spinLine = fmt.Sprintf("%s %s %s", m.spinner.View(), m.theme.Yellow(statusText), m.theme.Dim(fmt.Sprintf("(%s)", FormatElapsed(m.elapsed))))
-	} else {
-		spinLine = fmt.Sprintf("%s %s %s", m.spinner.View(), m.theme.Cyan(statusText), m.theme.Dim(fmt.Sprintf("(%s · Esc/Ctrl+C to cancel)", FormatElapsed(m.elapsed))))
-	}
-	parts = append(parts, TruncateVisible(spinLine, m.width))
-	return strings.Join(parts, "\n")
-}
-
-func (m AppModel) View() tea.View {
-	if m.quitting {
-		v := tea.NewView("")
-		v.AltScreen = false
-		return v
-	}
-
-	var b strings.Builder
-	headerLines := 0
-
-	if m.state == StateRunning {
-		header := m.renderRunningHeader()
-		b.WriteString(header)
-		b.WriteByte('\n')
-		box, _ := m.composer.RenderBox(false, runningStatusHint)
-		b.WriteString(box)
-		v := tea.NewView(b.String())
-		v.AltScreen = false
-		return v
-	}
-
-	if m.exitHint {
-		b.WriteString(TruncateVisible(m.theme.Yellow("Press Ctrl+C again to exit"), m.width))
-		b.WriteByte('\n')
-		headerLines = 1
-	}
-
-	box, cur := m.composer.RenderBox(true, idleStatusHint)
-	b.WriteString(box)
-
-	v := tea.NewView(b.String())
-	v.AltScreen = false
-	if cur != nil {
-		cur.Position.Y += headerLines
-		v.Cursor = cur
-	}
-	return v
-}
-
-func formatAssistantReply(theme Theme, text string, empty bool, width int) string {
-	if empty || strings.TrimSpace(text) == "" {
-		return fmt.Sprintf("%s %s", theme.Green("●"), theme.Dim("(empty response)"))
-	}
-	clean := SanitizeTerminal(strings.ReplaceAll(text, "\r\n", "\n"))
-	wrapWidth := max(20, ClampComposerWidth(width)-2)
-	wrapped := WrapText(clean, wrapWidth)
-	lines := strings.Split(wrapped, "\n")
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s", theme.Green("●"), lines[0])
-	for _, line := range lines[1:] {
-		b.WriteByte('\n')
-		b.WriteString(line)
-	}
-	return b.String()
-}
-
-func RunApp(ctx context.Context, in io.Reader, out io.Writer, theme Theme, initialMeta PromptMeta, onSubmit AppSubmitFunc) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	runCtx, runCancel := context.WithCancel(ctx)
-	model := NewAppModel(runCtx, theme, initialMeta, TerminalWidth(out), onSubmit)
-	defer func() {
-		runCancel()
-		close(model.stopCh)
-	}()
-
-	p := tea.NewProgram(model, tea.WithContext(runCtx), tea.WithInput(in), tea.WithOutput(out))
-	_, err := p.Run()
-	return err
+	return m, nil
 }
