@@ -55,6 +55,12 @@ func (m AppModel) View() tea.View {
 		return v
 	}
 
+	if m.state == StateApproval {
+		v := tea.NewView(m.renderApprovalView())
+		v.AltScreen = false
+		return v
+	}
+
 	var b strings.Builder
 	headerLines := 0
 
