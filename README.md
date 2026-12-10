@@ -49,18 +49,18 @@ confirmation before executing.
 ## Architecture
 
 ```text
-User prompt (inline Bubble Tea v2 multi-line composer with / autocomplete and history)
-  -> Agent turn loop (bounded by AGENT_MAX_STEPS, auto-pruned context budget)
-       -> llm.Provider streaming call (Gemini pool rotation + 429/503 retries, Ctrl+C cancels)
-       -> text deltas -> stream sanitized word-wrapped tokens live to terminal
+User prompt (persistent inline Bubble Tea v2 app: multi-line composer, / menu, history)
+  -> Agent turn loop (bounded by AGENT_MAX_STEPS, auto-pruned context budget, EventSink)
+       -> llm.Provider streaming call (Gemini pool rotation + 429/503 retries, Esc/Ctrl+C cancels)
+       -> text deltas -> live preview above locked composer -> Glamour v2 markdown in scrollback
        -> tool calls:
             auto tools (list_dir, read_file, glob_files, search_files, read_output)
               -> execute inside os.OpenRoot confinement (large outputs shunted by ID)
             mutating tools (write_file, edit_file, run_command; blocked in /mode plan)
-              -> print framed diff / sandboxed command proposal
-              -> prompt Allow? [y/N] (or [y/N/a] for non-risky commands)
+              -> render exact diff / sandboxed command proposal inline
+              -> flush buffered input, single-key approval ([y] allow, [a] session, [N/Esc/Enter] deny)
               -> denied -> return denial text to model
-              -> approved -> checkpoint / verify snapshot, execute, return plain text
+              -> approved -> checkpoint / verify snapshot, execute, print compact tool block
        -> record redacted JSONL trace events and repeat
 ```
 
@@ -74,8 +74,10 @@ main.go                  CLI entrypoint: sandbox helper, config, provider, trace
 internal/
   agent/
     agent.go             turn loop, /compact, token accounting, trace hooks
+    events.go            UI-agnostic EventSink interface and plain non-TTY fallback sink
+    tui.go               persistent inline Bubble Tea v2 adapter for interactive TTY sessions
     stream.go            live sanitized word-wrapping stream printer with split-secret holdback
-    cli.go               interactive session loop and slash commands
+    cli.go               interactive/plain session router and slash commands
     context.go           real usage tracking, stale tool-output pruning, workspace context
     dispatch.go          tool dispatch, approval gates, output shunting, trace logging
     policy.go            ask/plan permission modes and session command allow-rules
@@ -100,13 +102,19 @@ internal/
     trace.go             0o600 redacted JSONL session recorder and security validators
     store.go             validated session loader and lightweight session list scanner
   ui/
-    theme.go             TTY-aware ANSI theme, Unicode boxes, status bar, terminal sanitization
+    app.go               persistent inline Bubble Tea v2 state machine (idle, running, cancellation)
+    app_approval.go      inline safety-critical approval prompt with input-flush arming guard
+    app_picker.go        inline arrow-key /model selector inside the persistent Bubble Tea app
+    app_view.go          inline view renderer and bounded shutdown runner
     composer.go          Bubble Tea v2 inline multi-line input composer, paste, editing, / menu
+    markdown.go          Glamour v2 ANSI-16 markdown renderer with verbatim fenced code blocks
+    transcript.go        user/assistant turn, compact tool-call block, notice, and error formatters
+    theme.go             TTY-aware ANSI-16 theme, Unicode boxes, status bar, OSC/ANSI sanitization
     wrap.go              grapheme-safe word wrapper with hyphenated forced mid-word breaks
     diff.go              bounded LCS line-numbered unified diff
-    spinner.go           Braille thinking/command spinner on TTY
-    approval.go          y/n and y/n/a prompts defaulting to N
-    picker.go            interactive raw-TTY arrow-key model selector
+    spinner.go           Braille thinking/command spinner for plain TTY fallback
+    approval.go          non-TTY y/n and y/n/a prompts defaulting to N
+    picker.go            model picker formatter and standalone raw-TTY selector
     prompt.go            slash command matching, display-width helpers, non-TTY fallback
 eval/
   suite.go               isolated temp-dir evaluation runner and scorecard formatter
@@ -146,14 +154,21 @@ Dockerfile               multi-stage Debian container for non-Linux hosts
 | `/clear`, `/reset` | Clear conversation history and counters |
 | `/exit`, `/quit` | Exit |
 
-In an interactive terminal, the inline composer soft-wraps long lines and grows
-up to 8 visible rows (scrolling internally for longer drafts), handles bracketed
-multi-line paste without submitting, and supports standard editing keys
-(`Home`/`End`, `Ctrl+A`/`E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`) and Unicode/IME
-input. Press `Enter` to send, `Ctrl+J` / `Alt+Enter` / `Shift+Enter` to insert a
-newline, and `/` for live filtered command suggestions (`Tab` completes,
-`Up`/`Down` selects or browses session history). Pressing `Ctrl+C` clears a
-non-empty draft or cancels an active turn without exiting the CLI.
+In an interactive terminal, the app runs in inline mode (`AltScreen: false`),
+preserving native terminal scrollback, mouse selection, and copy-paste. The
+multi-line composer soft-wraps long lines and grows up to 8 visible rows
+(scrolling internally for longer drafts), handles bracketed multi-line paste
+without submitting, and supports standard editing keys (`Home`/`End`,
+`Ctrl+A`/`E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`) and Unicode/IME input. Press
+`Enter` to send, `Ctrl+J` / `Alt+Enter` / `Shift+Enter` to insert a newline,
+and `/` for live filtered command suggestions (`Tab` completes, `Up`/`Down`
+selects or browses deduplicated session history). While the agent works, the
+locked composer and live spinner stay visible and `Esc` or `Ctrl+C` cancels the
+active turn; idle `Ctrl+C` clears a draft (or exits on a second press when
+empty) and `Ctrl+D` exits immediately. Approvals and `/model` selection render
+inline with input flushing and strict default-deny (`y` allows once, `a` allows
+non-risky commands for the session, `n`/`Esc`/`Enter` denies). Non-TTY stdin,
+`TERM=dumb`, and `NO_COLOR` automatically fall back to plain ANSI-free output.
 
 ## Running
 
