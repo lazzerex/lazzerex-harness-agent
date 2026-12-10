@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -15,6 +16,7 @@ const (
 	MinComposerHeight       = 1
 	MaxComposerHeight       = 8
 	MaxComposerContentLines = 1000
+	maxPromptHistory        = 200
 )
 
 func ClampComposerWidth(w int) int {
@@ -73,7 +75,7 @@ func NewComposerModel(theme Theme, meta PromptMeta, width int, promptHistory []s
 		return "  "
 	})
 
-	styles := textarea.DefaultStyles(true)
+	styles := textarea.Styles{}
 	styles.Focused.Base = lipgloss.NewStyle()
 	styles.Focused.Text = lipgloss.NewStyle()
 	styles.Focused.CursorLine = lipgloss.NewStyle()
@@ -163,7 +165,12 @@ func (m *ComposerModel) AddHistory(entry string) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
-	m.promptHistory = append(m.promptHistory, entry)
+	if n := len(m.promptHistory); n == 0 || m.promptHistory[n-1] != entry {
+		m.promptHistory = append(m.promptHistory, entry)
+		if len(m.promptHistory) > maxPromptHistory {
+			m.promptHistory = slices.Delete(m.promptHistory, 0, len(m.promptHistory)-maxPromptHistory)
+		}
+	}
 	m.histIdx = len(m.promptHistory)
 	m.savedDraft = ""
 }
@@ -173,7 +180,7 @@ func (m *ComposerModel) ResolveSubmit() (string, bool) {
 	if strings.TrimSpace(val) == "" {
 		return "", false
 	}
-	if !strings.Contains(val, "\n") && strings.HasPrefix(val, "/") && !isExactSlashCommand(val) && !strings.Contains(val, " ") {
+	if !strings.Contains(val, "\n") && strings.HasPrefix(val, "/") && !strings.Contains(val, " ") && (!isExactSlashCommand(val) || m.selectedIdx > 0) {
 		if m.acceptSlashSelection(false) {
 			val = m.ta.Value()
 		}
@@ -238,6 +245,7 @@ func (m ComposerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ta.Reset()
 				m.selectedIdx = 0
 				m.histIdx = len(m.promptHistory)
+				m.savedDraft = ""
 				return m, nil
 			}
 			m.cancelled = true
@@ -252,15 +260,10 @@ func (m ComposerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 		case "enter", "ctrl+m":
-			if msg.Key().Mod == 0 {
-				val := m.ta.Value()
-				if strings.TrimSpace(val) == "" {
+			if msg.Key().Mod&^lockKeyModMask == 0 {
+				val, ok := m.ResolveSubmit()
+				if !ok {
 					return m, nil
-				}
-				if !strings.Contains(val, "\n") && strings.HasPrefix(val, "/") && !isExactSlashCommand(val) && !strings.Contains(val, " ") {
-					if m.acceptSlashSelection(false) {
-						val = m.ta.Value()
-					}
 				}
 				m.submitted = val
 				m.hasSubmitted = true
@@ -370,7 +373,7 @@ func (m ComposerModel) renderSlashMenu(matches []SlashCommand) string {
 	var b strings.Builder
 	for i, cmd := range visible {
 		actualIdx := start + i
-		label := fmt.Sprintf("%-16s", cmd.Name+cmd.Args)
+		label := fmt.Sprintf("%-21s", cmd.Name+cmd.Args)
 		var row string
 		if actualIdx == m.selectedIdx {
 			row = fmt.Sprintf("%s %s %s", m.theme.Cyan("▸"), m.theme.Bold(m.theme.Cyan(label)), cmd.Desc)
