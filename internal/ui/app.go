@@ -28,6 +28,7 @@ type AppState int
 const (
 	StateIdle AppState = iota
 	StateRunning
+	StateApproval
 )
 
 type AppEventKind int
@@ -42,6 +43,7 @@ const (
 	AppEventPrint
 	AppEventError
 	AppEventCancelled
+	AppEventApproval
 	AppEventExec
 	AppEventTurnDone
 )
@@ -52,6 +54,7 @@ type AppEvent struct {
 	EmptyReply bool
 	Tool       *ToolBlock
 	Notice     NoticeLevel
+	Approval   *ApprovalPrompt
 	Meta       PromptMeta
 	ShouldExit bool
 	ExecFn     func(in io.Reader, out io.Writer) error
@@ -66,8 +69,9 @@ type appEventMsg struct {
 }
 
 type elapsedTickMsg struct {
-	runID int
-	at    time.Time
+	runID  int
+	tickID int
+	at     time.Time
 }
 
 type execFinishedMsg struct {
@@ -75,28 +79,32 @@ type execFinishedMsg struct {
 }
 
 type AppModel struct {
-	ctx           context.Context
-	state         AppState
-	composer      ComposerModel
-	spinner       spinner.Model
-	theme         Theme
-	meta          PromptMeta
-	width         int
-	termHeight    int
-	status        string
-	runStart      time.Time
-	elapsed       time.Duration
-	streamBuf     []byte
-	cancelPending bool
-	execActive    bool
-	exitHint      bool
-	quitting      bool
-	runSeq        int
-	turnCancel    context.CancelFunc
-	turnWG        *sync.WaitGroup
-	eventCh       chan AppEvent
-	stopCh        chan struct{}
-	onSubmit      AppSubmitFunc
+	ctx             context.Context
+	state           AppState
+	composer        ComposerModel
+	spinner         spinner.Model
+	theme           Theme
+	meta            PromptMeta
+	width           int
+	termHeight      int
+	status          string
+	runStart        time.Time
+	elapsed         time.Duration
+	streamBuf       []byte
+	cancelPending   bool
+	execActive      bool
+	pendingApproval *ApprovalPrompt
+	approvalArmed   bool
+	approvalSeq     int
+	exitHint        bool
+	quitting        bool
+	runSeq          int
+	tickSeq         int
+	turnCancel      context.CancelFunc
+	turnWG          *sync.WaitGroup
+	eventCh         chan AppEvent
+	stopCh          chan struct{}
+	onSubmit        AppSubmitFunc
 }
 
 func NewAppModel(ctx context.Context, theme Theme, meta PromptMeta, width int, onSubmit AppSubmitFunc) AppModel {
@@ -135,6 +143,7 @@ func (m AppModel) Status() string       { return m.status }
 func (m AppModel) InputValue() string   { return m.composer.Value() }
 func (m AppModel) Width() int           { return m.width }
 func (m AppModel) StreamBuffer() string { return string(m.streamBuf) }
+func (m AppModel) ApprovalArmed() bool  { return m.approvalArmed }
 
 func (m AppModel) Init() tea.Cmd {
 	return nil
@@ -163,10 +172,15 @@ func (m *AppModel) takeStream() string {
 	return s
 }
 
-func elapsedTickCmd(runID int) tea.Cmd {
+func elapsedTickCmd(runID, tickID int) tea.Cmd {
 	return tea.Tick(elapsedTickInterval, func(t time.Time) tea.Msg {
-		return elapsedTickMsg{runID: runID, at: t}
+		return elapsedTickMsg{runID: runID, tickID: tickID, at: t}
 	})
+}
+
+func (m *AppModel) nextElapsedTickCmd() tea.Cmd {
+	m.tickSeq++
+	return elapsedTickCmd(m.runSeq, m.tickSeq)
 }
 
 func waitForEventCmd(runID int, ch <-chan AppEvent) tea.Cmd {
@@ -240,7 +254,7 @@ func (m *AppModel) startTurn(input string) tea.Cmd {
 	} else {
 		eventLoop = waitForEventCmd(runID, eventCh)
 	}
-	return tea.Batch(m.spinner.Tick, elapsedTickCmd(runID), eventLoop)
+	return tea.Batch(m.spinner.Tick, m.nextElapsedTickCmd(), eventLoop)
 }
 
 func (m *AppModel) cancelActiveTurn() {
@@ -273,24 +287,31 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case elapsedTickMsg:
-		if m.state != StateRunning || m.execActive || msg.runID != m.runSeq {
+		if m.state != StateRunning || m.execActive || msg.runID != m.runSeq || msg.tickID != m.tickSeq {
 			return m, nil
 		}
 		m.elapsed = time.Since(m.runStart)
-		return m, elapsedTickCmd(m.runSeq)
+		return m, elapsedTickCmd(m.runSeq, m.tickSeq)
 
 	case execFinishedMsg:
 		if m.state != StateRunning || msg.runID != m.runSeq {
 			return m, nil
 		}
 		m.execActive = false
-		return m, tea.Batch(m.spinner.Tick, elapsedTickCmd(m.runSeq), waitForEventCmd(m.runSeq, m.eventCh))
+		return m, tea.Batch(m.spinner.Tick, m.nextElapsedTickCmd(), waitForEventCmd(m.runSeq, m.eventCh))
+
+	case approvalArmedMsg:
+		if m.state != StateApproval || msg.runID != m.runSeq || msg.approvalID != m.approvalSeq {
+			return m, nil
+		}
+		m.approvalArmed = true
+		return m, nil
 
 	case appEventMsg:
 		return m.handleAppEvent(msg)
 
 	case tea.PasteMsg:
-		if m.state == StateRunning {
+		if m.state != StateIdle {
 			return m, nil
 		}
 		m.exitHint = false
@@ -299,12 +320,15 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.KeyPressMsg:
-		if m.state == StateRunning {
+		switch m.state {
+		case StateRunning:
 			switch msg.String() {
 			case "esc", "ctrl+c":
 				m.cancelActiveTurn()
 			}
 			return m, nil
+		case StateApproval:
+			return m.handleApprovalKey(msg)
 		}
 		return m.handleIdleKey(msg)
 	}
@@ -429,6 +453,9 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 		lines = append(lines, FormatCancelled(m.theme))
 		return m, tea.Sequence(tea.Println(strings.Join(lines, "\n")), nextEvent)
 
+	case AppEventApproval:
+		return m.handleApprovalEvent(ev.Approval, nextEvent)
+
 	case AppEventExec:
 		m.execActive = true
 		execCmd := tea.Exec(&funcExecCommand{fn: ev.ExecFn}, func(err error) tea.Msg {
@@ -450,6 +477,11 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m AppModel) finishTurn(ev AppEvent) (tea.Model, tea.Cmd) {
+	if m.pendingApproval != nil {
+		sendApprovalDecision(m.pendingApproval, ApprovalDenied)
+		m.pendingApproval = nil
+	}
+	m.approvalArmed = false
 	if m.turnCancel != nil {
 		m.turnCancel()
 		m.turnCancel = nil
