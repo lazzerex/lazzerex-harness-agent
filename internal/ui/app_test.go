@@ -280,3 +280,360 @@ func TestAppModelStreamBufCapAndShutdownWait(t *testing.T) {
 		t.Fatal("waitTurnShutdown returned before turn goroutine completed")
 	}
 }
+
+func startRunningAppForApproval(t *testing.T) (AppModel, chan struct{}, chan struct{}) {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m := NewAppModel(context.Background(), Theme{Color: false}, PromptMeta{Model: "m1", Workdir: "work", Mode: "ask", Sandbox: "bwrap"}, 80,
+		func(ctx context.Context, _ string, _ func(AppEvent)) (PromptMeta, bool) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return PromptMeta{Model: "m1", Workdir: "work", Mode: "ask", Sandbox: "bwrap"}, false
+		},
+	)
+	m = typeAppText(m, "edit file")
+	m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	<-started
+	return m, started, release
+}
+
+func TestAppModelApprovalPreArmFlushAndHiddenComposer(t *testing.T) {
+	m, _, release := startRunningAppForApproval(t)
+	defer close(release)
+	defer close(m.stopCh)
+
+	respCh := make(chan ApprovalDecision, 1)
+	m, cmd := sendAppMsg(m, appEventMsg{
+		runID: m.runSeq,
+		ev: AppEvent{
+			Kind: AppEventApproval,
+			Approval: &ApprovalPrompt{
+				Tool:        "write_file",
+				Target:      `"demo.txt"`,
+				Proposal:    "Proposal: write_file \"demo.txt\"\n+hello",
+				AllowAlways: false,
+				Response:    respCh,
+			},
+		},
+	})
+	if cmd == nil {
+		t.Fatal("AppEventApproval must return print+arm command")
+	}
+	if m.State() != StateApproval {
+		t.Fatalf("state = %v, want StateApproval", m.State())
+	}
+	if m.ApprovalArmed() {
+		t.Fatal("approval must start unarmed to flush buffered input")
+	}
+
+	view := m.View()
+	if view.AltScreen {
+		t.Fatal("approval view must stay inline (AltScreen=false)")
+	}
+	if view.Cursor != nil {
+		t.Fatal("approval view must hide composer cursor")
+	}
+	if strings.Contains(view.Content, idlePlaceholder) || strings.Contains(view.Content, runningPlaceholder) {
+		t.Fatalf("composer must be hidden during approval:\n%s", view.Content)
+	}
+	for _, want := range []string{"Approval required", `write_file "demo.txt"`, "Allow?", "[y]", "[N/Esc/Enter]", "(flushing input…)"} {
+		if !strings.Contains(view.Content, want) {
+			t.Fatalf("approval view missing %q:\n%s", want, view.Content)
+		}
+	}
+
+	preArmMsgs := []tea.Msg{
+		tea.KeyPressMsg{Code: 'y', Text: "y"},
+		tea.KeyPressMsg{Code: 'a', Text: "a"},
+		tea.KeyPressMsg{Code: 'n', Text: "n"},
+		tea.KeyPressMsg{Code: tea.KeyEscape},
+		tea.KeyPressMsg{Code: tea.KeyEnter},
+		tea.KeyPressMsg{Code: 'x', Text: "x"},
+		tea.PasteMsg{Content: "y"},
+	}
+	for _, msg := range preArmMsgs {
+		m, _ = sendAppMsg(m, msg)
+	}
+	if m.State() != StateApproval {
+		t.Fatalf("pre-arm stray input resolved approval prematurely: state=%v", m.State())
+	}
+	select {
+	case dec := <-respCh:
+		t.Fatalf("pre-arm stray input sent decision %v", dec)
+	default:
+	}
+
+	m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq + 1, approvalID: m.approvalSeq})
+	m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq, approvalID: m.approvalSeq + 1})
+	if m.ApprovalArmed() {
+		t.Fatal("stale approvalArmedMsg must not arm approval")
+	}
+
+	m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq, approvalID: m.approvalSeq})
+	if !m.ApprovalArmed() {
+		t.Fatal("matching approvalArmedMsg must arm approval")
+	}
+	if strings.Contains(m.View().Content, "(flushing input…)") {
+		t.Fatalf("armed view must clear flushing indicator:\n%s", m.View().Content)
+	}
+
+	m, _ = sendAppMsg(m, tea.WindowSizeMsg{Width: 64, Height: 30})
+	if m.State() != StateApproval || m.Width() != 64 {
+		t.Fatalf("resize during approval = (state=%v width=%d), want (StateApproval, 64)", m.State(), m.Width())
+	}
+
+	m, _ = sendAppMsg(m, tea.PasteMsg{Content: "y"})
+	if m.State() != StateApproval {
+		t.Fatalf("paste of 'y' must not approve or leave StateApproval, got %v", m.State())
+	}
+	select {
+	case dec := <-respCh:
+		t.Fatalf("paste of 'y' sent decision %v", dec)
+	default:
+	}
+
+	m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if m.State() != StateRunning {
+		t.Fatalf("state after 'y' = %v, want StateRunning", m.State())
+	}
+	select {
+	case dec := <-respCh:
+		if dec != ApprovalOnce {
+			t.Fatalf("decision = %v, want ApprovalOnce", dec)
+		}
+	default:
+		t.Fatal("expected ApprovalOnce decision on response channel")
+	}
+	if m.InputValue() != "" {
+		t.Fatalf("stray approval keys leaked into composer: %q", m.InputValue())
+	}
+}
+
+func TestAppModelApprovalKeysStrictDefaultDeny(t *testing.T) {
+	cases := []struct {
+		name        string
+		tool        string
+		allowAlways bool
+		key         tea.KeyPressMsg
+		want        ApprovalDecision
+	}{
+		{name: "lowercase y allows", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Text: "y"}, want: ApprovalOnce},
+		{name: "numlock y allows", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Text: "y", Mod: tea.ModNumLock}, want: ApprovalOnce},
+		{name: "capslock y denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Text: "y", Mod: tea.ModCapsLock}, want: ApprovalDenied},
+		{name: "uppercase Y denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'Y', Text: "Y", Mod: tea.ModShift}, want: ApprovalDenied},
+		{name: "ctrl+y denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}, want: ApprovalDenied},
+		{name: "alt+y denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Mod: tea.ModAlt}, want: ApprovalDenied},
+		{name: "repeat y denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'y', Text: "y", IsRepeat: true}, want: ApprovalDenied},
+		{name: "n denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'n', Text: "n"}, want: ApprovalDenied},
+		{name: "N denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'N', Text: "N", Mod: tea.ModShift}, want: ApprovalDenied},
+		{name: "esc denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: tea.KeyEscape}, want: ApprovalDenied},
+		{name: "enter denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: tea.KeyEnter}, want: ApprovalDenied},
+		{name: "space denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, want: ApprovalDenied},
+		{name: "random x denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'x', Text: "x"}, want: ApprovalDenied},
+		{name: "ctrl+d denies", tool: "write_file", allowAlways: false, key: tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, want: ApprovalDenied},
+		{name: "a allows session for non-risky run_command", tool: "run_command", allowAlways: true, key: tea.KeyPressMsg{Code: 'a', Text: "a"}, want: ApprovalAlways},
+		{name: "scrolllock a allows session for non-risky run_command", tool: "run_command", allowAlways: true, key: tea.KeyPressMsg{Code: 'a', Text: "a", Mod: tea.ModScrollLock}, want: ApprovalAlways},
+		{name: "A denies even when allowAlways", tool: "run_command", allowAlways: true, key: tea.KeyPressMsg{Code: 'A', Text: "A", Mod: tea.ModShift}, want: ApprovalDenied},
+		{name: "repeat a denies even when allowAlways", tool: "run_command", allowAlways: true, key: tea.KeyPressMsg{Code: 'a', Text: "a", IsRepeat: true}, want: ApprovalDenied},
+		{name: "a denies for risky run_command", tool: "run_command", allowAlways: false, key: tea.KeyPressMsg{Code: 'a', Text: "a"}, want: ApprovalDenied},
+		{name: "a denies for write_file even if flag set", tool: "write_file", allowAlways: true, key: tea.KeyPressMsg{Code: 'a', Text: "a"}, want: ApprovalDenied},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, release := startRunningAppForApproval(t)
+			defer close(release)
+			defer close(m.stopCh)
+
+			respCh := make(chan ApprovalDecision, 1)
+			m, _ = sendAppMsg(m, appEventMsg{
+				runID: m.runSeq,
+				ev: AppEvent{
+					Kind: AppEventApproval,
+					Approval: &ApprovalPrompt{
+						Tool:        tc.tool,
+						Proposal:    "proposal",
+						AllowAlways: tc.allowAlways,
+						Response:    respCh,
+					},
+				},
+			})
+
+			if tc.tool == "run_command" && tc.allowAlways {
+				if !strings.Contains(m.View().Content, "[a]") {
+					t.Fatalf("non-risky run_command view missing [a] option:\n%s", m.View().Content)
+				}
+			} else if strings.Contains(m.View().Content, "[a]") {
+				t.Fatalf("unexpected [a] option for tool=%s allowAlways=%v:\n%s", tc.tool, tc.allowAlways, m.View().Content)
+			}
+
+			m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq, approvalID: m.approvalSeq})
+			m, _ = sendAppMsg(m, tc.key)
+			if m.State() != StateRunning {
+				t.Fatalf("state after key = %v, want StateRunning", m.State())
+			}
+			select {
+			case got := <-respCh:
+				if got != tc.want {
+					t.Fatalf("decision = %v, want %v", got, tc.want)
+				}
+			default:
+				t.Fatal("missing approval decision on response channel")
+			}
+		})
+	}
+}
+
+func TestAppModelApprovalCtrlCAndTurnDoneSafety(t *testing.T) {
+	for _, armed := range []bool{false, true} {
+		name := "pre-arm"
+		if armed {
+			name = "armed"
+		}
+		t.Run("ctrl+c_"+name, func(t *testing.T) {
+			m, _, release := startRunningAppForApproval(t)
+			defer close(release)
+			defer close(m.stopCh)
+
+			respCh := make(chan ApprovalDecision, 1)
+			m, _ = sendAppMsg(m, appEventMsg{
+				runID: m.runSeq,
+				ev: AppEvent{
+					Kind: AppEventApproval,
+					Approval: &ApprovalPrompt{
+						Tool:     "run_command",
+						Proposal: "echo hi",
+						Response: respCh,
+					},
+				},
+			})
+			if armed {
+				m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq, approvalID: m.approvalSeq})
+			}
+
+			m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+			if !m.CancelPending() {
+				t.Fatal("Ctrl+C during approval must mark CancelPending")
+			}
+			if m.State() != StateRunning {
+				t.Fatalf("state after Ctrl+C = %v, want StateRunning", m.State())
+			}
+			select {
+			case dec := <-respCh:
+				if dec != ApprovalDenied {
+					t.Fatalf("Ctrl+C decision = %v, want ApprovalDenied", dec)
+				}
+			default:
+				t.Fatal("Ctrl+C must send ApprovalDenied")
+			}
+		})
+	}
+
+	t.Run("cancel_pending_auto_denies_late_approval", func(t *testing.T) {
+		m, _, release := startRunningAppForApproval(t)
+		defer close(release)
+		defer close(m.stopCh)
+
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+		if !m.CancelPending() {
+			t.Fatal("expected CancelPending after Esc")
+		}
+
+		respCh := make(chan ApprovalDecision, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventApproval,
+				Approval: &ApprovalPrompt{
+					Tool:     "write_file",
+					Proposal: "diff",
+					Response: respCh,
+				},
+			},
+		})
+		if m.State() != StateRunning {
+			t.Fatalf("late approval after cancel entered StateApproval: %v", m.State())
+		}
+		select {
+		case dec := <-respCh:
+			if dec != ApprovalDenied {
+				t.Fatalf("late approval decision = %v, want ApprovalDenied", dec)
+			}
+		default:
+			t.Fatal("late approval must immediately receive ApprovalDenied")
+		}
+	})
+
+	t.Run("turn_done_denies_pending_approval", func(t *testing.T) {
+		m, _, release := startRunningAppForApproval(t)
+		defer close(release)
+		defer close(m.stopCh)
+
+		respCh := make(chan ApprovalDecision, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventApproval,
+				Approval: &ApprovalPrompt{
+					Tool:     "edit_file",
+					Proposal: "diff",
+					Response: respCh,
+				},
+			},
+		})
+
+		m, _ = sendAppMsg(m, appEventMsg{runID: m.runSeq, ev: AppEvent{Kind: AppEventTurnDone}})
+		if m.State() != StateIdle {
+			t.Fatalf("state after TurnDone = %v, want StateIdle", m.State())
+		}
+		if m.ApprovalArmed() {
+			t.Fatal("ApprovalArmed must reset on TurnDone")
+		}
+		select {
+		case dec := <-respCh:
+			if dec != ApprovalDenied {
+				t.Fatalf("TurnDone pending approval decision = %v, want ApprovalDenied", dec)
+			}
+		default:
+			t.Fatal("TurnDone must deny pending approval")
+		}
+	})
+
+	t.Run("stale_elapsed_tick_dropped_after_approval_exit", func(t *testing.T) {
+		m, _, release := startRunningAppForApproval(t)
+		defer close(release)
+		defer close(m.stopCh)
+
+		oldTickID := m.tickSeq
+		respCh := make(chan ApprovalDecision, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventApproval,
+				Approval: &ApprovalPrompt{
+					Tool:     "run_command",
+					Proposal: "echo hi",
+					Response: respCh,
+				},
+			},
+		})
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		if m.tickSeq == oldTickID {
+			t.Fatal("approval exit must advance tickSeq")
+		}
+
+		var cmd tea.Cmd
+		m, cmd = sendAppMsg(m, elapsedTickMsg{runID: m.runSeq, tickID: oldTickID, at: time.Now()})
+		if cmd != nil {
+			t.Fatal("stale elapsedTickMsg must not schedule duplicate tick")
+		}
+		_, cmd = sendAppMsg(m, elapsedTickMsg{runID: m.runSeq, tickID: m.tickSeq, at: time.Now()})
+		if cmd == nil {
+			t.Fatal("current elapsedTickMsg must schedule next tick")
+		}
+	})
+}
