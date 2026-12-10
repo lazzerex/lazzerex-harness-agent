@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -13,8 +12,7 @@ import (
 )
 
 type tuiSink struct {
-	theme ui.Theme
-	emit  func(ui.AppEvent)
+	emit func(ui.AppEvent)
 }
 
 func (s *tuiSink) OnStatus(status string) {
@@ -64,49 +62,37 @@ func (s *tuiSink) OnCancelled() {
 }
 
 func (s *tuiSink) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
-	var (
-		decision ApprovalDecision
-		askErr   error
-	)
-	done := make(chan error, 1)
+	if err := ctx.Err(); err != nil {
+		return ApprovalDenied, err
+	}
+	allowAlways := req.Tool == "run_command" && req.AllowAlways
+	respCh := make(chan ui.ApprovalDecision, 1)
 	s.emit(ui.AppEvent{
-		Kind: ui.AppEventExec,
-		ExecFn: func(in io.Reader, out io.Writer) error {
-			r := bufio.NewReader(in)
-			if req.Tool == "run_command" {
-				dec, err := ui.AskCommandApproval(r, out, s.theme, req.Proposal, req.AllowAlways)
-				if err != nil {
-					askErr = err
-					return nil
-				}
-				switch dec {
-				case ui.ApprovalOnce:
-					decision = ApprovalOnce
-				case ui.ApprovalAlways:
-					decision = ApprovalAlways
-				default:
-					decision = ApprovalDenied
-				}
-				return nil
-			}
-			approved, err := ui.AskApproval(r, out, s.theme, req.Proposal)
-			if err != nil {
-				askErr = err
-				return nil
-			}
-			if approved {
-				decision = ApprovalOnce
-			}
-			return nil
+		Kind: ui.AppEventApproval,
+		Approval: &ui.ApprovalPrompt{
+			Tool:        req.Tool,
+			Target:      req.Target,
+			Proposal:    req.Proposal,
+			AllowAlways: allowAlways,
+			Response:    respCh,
 		},
-		ExecDone: done,
 	})
 	select {
-	case err := <-done:
-		if err != nil {
+	case dec := <-respCh:
+		if err := ctx.Err(); err != nil {
 			return ApprovalDenied, err
 		}
-		return decision, askErr
+		switch dec {
+		case ui.ApprovalOnce:
+			return ApprovalOnce, nil
+		case ui.ApprovalAlways:
+			if allowAlways {
+				return ApprovalAlways, nil
+			}
+			return ApprovalDenied, nil
+		default:
+			return ApprovalDenied, nil
+		}
 	case <-ctx.Done():
 		return ApprovalDenied, ctx.Err()
 	}
@@ -175,7 +161,7 @@ func runInteractiveApp(ctx context.Context, ag *Agent, in io.Reader, out io.Writ
 			return buildPromptMeta(ag, history), false
 		}
 
-		sink := &tuiSink{theme: theme, emit: emit}
+		sink := &tuiSink{emit: emit}
 		if ag != nil {
 			ag.Events = sink
 			defer func() { ag.Events = nil }()
