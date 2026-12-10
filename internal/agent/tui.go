@@ -115,40 +115,33 @@ func buildPromptMeta(ag *Agent, history []llm.Message) ui.PromptMeta {
 }
 
 func runInteractiveModelPicker(ctx context.Context, ag *Agent, theme ui.Theme, emit func(ui.AppEvent)) {
+	if err := ctx.Err(); err != nil {
+		return
+	}
 	models := ag.AvailableModels()
-	var (
-		chosen  string
-		changed bool
-		pickErr error
-	)
-	done := make(chan error, 1)
+	respCh := make(chan ui.ModelPickResult, 1)
 	emit(ui.AppEvent{
-		Kind: ui.AppEventExec,
-		ExecFn: func(in io.Reader, out io.Writer) error {
-			chosen, changed, pickErr = ui.SelectModelInteractive(in, out, theme, models, ag.ActiveModel())
-			return nil
+		Kind: ui.AppEventModelPicker,
+		ModelPicker: &ui.ModelPickerPrompt{
+			Models:   models,
+			Current:  ag.ActiveModel(),
+			Response: respCh,
 		},
-		ExecDone: done,
 	})
 	select {
-	case err := <-done:
-		if err != nil {
-			emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %s", theme.Red("Error:"), ui.SanitizeInline(err.Error()))})
+	case res := <-respCh:
+		if ctx.Err() != nil {
 			return
 		}
+		if res.Changed && res.Chosen != "" {
+			ag.UpdateModel(res.Chosen)
+			emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("Model switched to: %s", ag.ActiveModel())})
+			return
+		}
+		emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: theme.Dim("Model unchanged: " + ag.ActiveModel())})
 	case <-ctx.Done():
 		return
 	}
-	if pickErr != nil {
-		emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("%s %s", theme.Red("Error:"), ui.SanitizeInline(pickErr.Error()))})
-		return
-	}
-	if changed {
-		ag.UpdateModel(chosen)
-		emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: fmt.Sprintf("Model switched to: %s", ag.ActiveModel())})
-		return
-	}
-	emit(ui.AppEvent{Kind: ui.AppEventPrint, Text: theme.Dim("Model unchanged: " + ag.ActiveModel())})
 }
 
 func runInteractiveApp(ctx context.Context, ag *Agent, in io.Reader, out io.Writer, theme ui.Theme) error {
