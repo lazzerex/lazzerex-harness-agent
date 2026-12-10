@@ -3,12 +3,14 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lazzerex/lazzerex-harness-agent/internal/llm"
+	"github.com/lazzerex/lazzerex-harness-agent/internal/ui"
 )
 
 type recordingSink struct {
@@ -125,4 +127,116 @@ func TestAgentEventSinkCancelDuringTurn(t *testing.T) {
 	if out.Len() != 0 {
 		t.Fatalf("unexpected direct Out write: %q", out.String())
 	}
+}
+
+func TestTUISinkRequestApprovalInlineEventAndCancel(t *testing.T) {
+	t.Run("emits_inline_approval_and_maps_decisions", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			req       ApprovalRequest
+			uiDec     ui.ApprovalDecision
+			wantAllow bool
+			wantDec   ApprovalDecision
+		}{
+			{
+				name:      "write_file once",
+				req:       ApprovalRequest{Tool: "write_file", Target: `"a.txt"`, Proposal: "diff", AllowAlways: false},
+				uiDec:     ui.ApprovalOnce,
+				wantAllow: false,
+				wantDec:   ApprovalOnce,
+			},
+			{
+				name:      "write_file blocks always",
+				req:       ApprovalRequest{Tool: "write_file", Target: `"a.txt"`, Proposal: "diff", AllowAlways: true},
+				uiDec:     ui.ApprovalAlways,
+				wantAllow: false,
+				wantDec:   ApprovalDenied,
+			},
+			{
+				name:      "run_command non-risky always",
+				req:       ApprovalRequest{Tool: "run_command", Proposal: "go test", AllowAlways: true},
+				uiDec:     ui.ApprovalAlways,
+				wantAllow: true,
+				wantDec:   ApprovalAlways,
+			},
+			{
+				name:      "run_command risky blocks always",
+				req:       ApprovalRequest{Tool: "run_command", Proposal: "rm -rf /tmp/x", AllowAlways: false},
+				uiDec:     ui.ApprovalAlways,
+				wantAllow: false,
+				wantDec:   ApprovalDenied,
+			},
+			{
+				name:      "denied stays denied",
+				req:       ApprovalRequest{Tool: "edit_file", Target: `"b.go"`, Proposal: "diff"},
+				uiDec:     ui.ApprovalDenied,
+				wantAllow: false,
+				wantDec:   ApprovalDenied,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotEvent ui.AppEvent
+				sink := &tuiSink{
+					emit: func(ev ui.AppEvent) {
+						gotEvent = ev
+						if ev.Approval != nil && ev.Approval.Response != nil {
+							ev.Approval.Response <- tc.uiDec
+						}
+					},
+				}
+				got, err := sink.RequestApproval(context.Background(), tc.req)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if gotEvent.Kind != ui.AppEventApproval || gotEvent.Approval == nil {
+					t.Fatalf("expected AppEventApproval, got kind=%v approval=%v", gotEvent.Kind, gotEvent.Approval)
+				}
+				if gotEvent.Approval.AllowAlways != tc.wantAllow {
+					t.Fatalf("emitted AllowAlways = %v, want %v", gotEvent.Approval.AllowAlways, tc.wantAllow)
+				}
+				if gotEvent.Approval.Proposal != tc.req.Proposal {
+					t.Fatalf("emitted Proposal = %q, want %q", gotEvent.Approval.Proposal, tc.req.Proposal)
+				}
+				if got != tc.wantDec {
+					t.Fatalf("decision = %v, want %v", got, tc.wantDec)
+				}
+			})
+		}
+	})
+
+	t.Run("cancelled_context_denies_without_blocking", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		sink := &tuiSink{
+			emit: func(_ ui.AppEvent) {
+				cancel()
+			},
+		}
+		got, err := sink.RequestApproval(ctx, ApprovalRequest{Tool: "run_command", Proposal: "echo hi", AllowAlways: true})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if got != ApprovalDenied {
+			t.Fatalf("decision on cancel = %v, want ApprovalDenied", got)
+		}
+	})
+
+	t.Run("pre_cancelled_context_skips_emit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		emitted := false
+		sink := &tuiSink{
+			emit: func(_ ui.AppEvent) {
+				emitted = true
+			},
+		}
+		got, err := sink.RequestApproval(ctx, ApprovalRequest{Tool: "write_file", Proposal: "diff"})
+		if !errors.Is(err, context.Canceled) || got != ApprovalDenied {
+			t.Fatalf("got (%v, %v), want (ApprovalDenied, context.Canceled)", got, err)
+		}
+		if emitted {
+			t.Fatal("pre-cancelled context must not emit approval prompt")
+		}
+	})
 }
