@@ -40,7 +40,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 	case "/help":
 		lines := []string{theme.Bold("Commands:")}
 		for _, item := range ui.SlashCommands {
-			lines = append(lines, fmt.Sprintf("  %-17s %s", item.Name+item.Args, item.Desc))
+			lines = append(lines, fmt.Sprintf("  %-21s %s", item.Name+item.Args, item.Desc))
 		}
 		lines = append(lines,
 			"",
@@ -49,7 +49,7 @@ func handleSlashCommand(ctx context.Context, ag *Agent, history []llm.Message, i
 			"  y/n:    write_file, edit_file (blocked in /mode plan)",
 			"  y/n/a:  run_command (a = session allow; blocked in /mode plan)",
 			"",
-			theme.Dim("Tips: type / for live suggestions (Tab/→ accept, ↑/↓ select), Ctrl+C cancels active turn."),
+			theme.Dim("Tips: type / for live suggestions (Tab accept, ↑/↓ select), Ctrl+J newline, Esc/Ctrl+C cancels active turn."),
 		)
 		fmt.Fprintln(out, ui.RenderOpenFrame("Help", strings.Join(lines, "\n"), theme.Cyan, theme))
 		return history, false
