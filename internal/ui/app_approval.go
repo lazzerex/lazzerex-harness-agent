@@ -12,7 +12,6 @@ const (
 	approvalArmDelay         = 150 * time.Millisecond
 	approvalStatusHint       = "y allow · N/Esc/Enter deny"
 	approvalAlwaysStatusHint = "y allow · a session · N/Esc/Enter deny"
-	approvalLockModMask      = tea.ModNumLock | tea.ModScrollLock
 )
 
 type ApprovalPrompt struct {
@@ -103,7 +102,7 @@ func (m AppModel) handleApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	dec := ApprovalDenied
 	key := msg.Key()
-	if key.Mod&^approvalLockModMask == 0 && !key.IsRepeat {
+	if key.Mod&^lockKeyModMask == 0 && !key.IsRepeat {
 		switch msg.String() {
 		case "y":
 			dec = ApprovalOnce
