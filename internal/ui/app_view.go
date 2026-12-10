@@ -11,17 +11,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-type funcExecCommand struct {
-	fn  func(in io.Reader, out io.Writer) error
-	in  io.Reader
-	out io.Writer
-}
-
-func (c *funcExecCommand) Run() error            { return c.fn(c.in, c.out) }
-func (c *funcExecCommand) SetStdin(r io.Reader)  { c.in = r }
-func (c *funcExecCommand) SetStdout(w io.Writer) { c.out = w }
-func (c *funcExecCommand) SetStderr(io.Writer)   {}
-
 func (m AppModel) renderRunningHeader() string {
 	var parts []string
 	if len(m.streamBuf) > 0 {
@@ -57,6 +46,12 @@ func (m AppModel) View() tea.View {
 
 	if m.state == StateApproval {
 		v := tea.NewView(m.renderApprovalView())
+		v.AltScreen = false
+		return v
+	}
+
+	if m.state == StateModelPicker {
+		v := tea.NewView(m.renderModelPickerView())
 		v.AltScreen = false
 		return v
 	}
