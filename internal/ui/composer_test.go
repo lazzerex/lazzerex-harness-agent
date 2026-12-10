@@ -192,3 +192,84 @@ func TestComposerHistoryAndCtrlDExit(t *testing.T) {
 		t.Fatal("Ctrl+D on empty input must cancel/exit")
 	}
 }
+
+func TestComposerHistoryDraftPreservationDedupAndWrappedLines(t *testing.T) {
+	m := NewComposerModel(Theme{Color: false}, PromptMeta{Model: "m", Workdir: "."}, 44, nil)
+	m.AddHistory("alpha")
+	m.AddHistory("alpha")
+	m.AddHistory("beta")
+	if len(m.promptHistory) != 2 {
+		t.Fatalf("history len after consecutive dedup = %d, want 2", len(m.promptHistory))
+	}
+
+	m = typeText(m, "unsent draft")
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.Value() != "beta" {
+		t.Fatalf("Up #1 = %q, want beta", m.Value())
+	}
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.Value() != "alpha" {
+		t.Fatalf("Up #2 = %q, want alpha", m.Value())
+	}
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if m.Value() != "unsent draft" {
+		t.Fatalf("Down back to saved draft = %q, want %q", m.Value(), "unsent draft")
+	}
+
+	m = sendMsg(m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if m.Value() != "" || m.savedDraft != "" {
+		t.Fatalf("Ctrl+C did not clear draft and savedDraft: val=%q saved=%q", m.Value(), m.savedDraft)
+	}
+
+	wrapped := strings.Repeat("word ", 14)
+	m = typeText(m, wrapped)
+	if m.LineInfo().RowOffset == 0 {
+		t.Fatalf("expected cursor on wrapped row > 0, got %+v", m.LineInfo())
+	}
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.Value() != wrapped {
+		t.Fatalf("Up on wrapped visual row > 0 must not load history, got %q", m.Value())
+	}
+}
+
+func TestComposerSlashMenuFilteringSelectionAndNoColor(t *testing.T) {
+	m := NewComposerModel(Theme{Color: false}, PromptMeta{Model: "m1", Workdir: "work", Mode: "ask", Sandbox: "bwrap"}, 80, nil)
+	m = typeText(m, "/mo")
+	view := m.View().Content
+	if strings.Contains(view, "\x1b") {
+		t.Fatalf("NO_COLOR composer slash menu leaked ANSI escape: %q", view)
+	}
+	for _, want := range []string{"/mode", "/model"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("slash menu missing %q:\n%s", want, view)
+		}
+	}
+
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.Value() != "/mode " {
+		t.Fatalf("Tab on /mode should append trailing space for args, got %q", m.Value())
+	}
+
+	m.ResetInput()
+	m = typeText(m, "/he")
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.Value() != "/help" {
+		t.Fatalf("Tab on /help should not append trailing space, got %q", m.Value())
+	}
+
+	m.ResetInput()
+	m = typeText(m, "/mode")
+	m = sendMsg(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	val, ok := m.ResolveSubmit()
+	if !ok || val != "/model" {
+		t.Fatalf("ResolveSubmit after /mode + Down = (%q, %v), want (/model, true)", val, ok)
+	}
+
+	m.ResetInput()
+	m = typeText(m, "/mode")
+	val, ok = m.ResolveSubmit()
+	if !ok || val != "/mode" {
+		t.Fatalf("ResolveSubmit on exact /mode = (%q, %v), want (/mode, true)", val, ok)
+	}
+}
