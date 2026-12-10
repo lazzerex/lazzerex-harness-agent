@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"io"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,7 @@ const (
 	runningPlaceholder  = "Working… (input blocked)"
 	idleStatusHint      = "Enter send · Ctrl+J newline · /help"
 	runningStatusHint   = "Esc/Ctrl+C cancel"
+	lockKeyModMask      = tea.ModNumLock | tea.ModScrollLock
 )
 
 type AppState int
@@ -29,6 +29,7 @@ const (
 	StateIdle AppState = iota
 	StateRunning
 	StateApproval
+	StateModelPicker
 )
 
 type AppEventKind int
@@ -44,21 +45,20 @@ const (
 	AppEventError
 	AppEventCancelled
 	AppEventApproval
-	AppEventExec
+	AppEventModelPicker
 	AppEventTurnDone
 )
 
 type AppEvent struct {
-	Kind       AppEventKind
-	Text       string
-	EmptyReply bool
-	Tool       *ToolBlock
-	Notice     NoticeLevel
-	Approval   *ApprovalPrompt
-	Meta       PromptMeta
-	ShouldExit bool
-	ExecFn     func(in io.Reader, out io.Writer) error
-	ExecDone   chan error
+	Kind        AppEventKind
+	Text        string
+	EmptyReply  bool
+	Tool        *ToolBlock
+	Notice      NoticeLevel
+	Approval    *ApprovalPrompt
+	ModelPicker *ModelPickerPrompt
+	Meta        PromptMeta
+	ShouldExit  bool
 }
 
 type AppSubmitFunc func(ctx context.Context, input string, emit func(AppEvent)) (PromptMeta, bool)
@@ -72,10 +72,6 @@ type elapsedTickMsg struct {
 	runID  int
 	tickID int
 	at     time.Time
-}
-
-type execFinishedMsg struct {
-	runID int
 }
 
 type AppModel struct {
@@ -92,8 +88,8 @@ type AppModel struct {
 	elapsed         time.Duration
 	streamBuf       []byte
 	cancelPending   bool
-	execActive      bool
 	pendingApproval *ApprovalPrompt
+	pendingPicker   *ModelPickerPrompt
 	approvalArmed   bool
 	approvalSeq     int
 	exitHint        bool
@@ -279,7 +275,7 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.state != StateRunning || m.execActive {
+		if m.state != StateRunning {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -287,18 +283,11 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case elapsedTickMsg:
-		if m.state != StateRunning || m.execActive || msg.runID != m.runSeq || msg.tickID != m.tickSeq {
+		if m.state != StateRunning || msg.runID != m.runSeq || msg.tickID != m.tickSeq {
 			return m, nil
 		}
 		m.elapsed = time.Since(m.runStart)
 		return m, elapsedTickCmd(m.runSeq, m.tickSeq)
-
-	case execFinishedMsg:
-		if m.state != StateRunning || msg.runID != m.runSeq {
-			return m, nil
-		}
-		m.execActive = false
-		return m, tea.Batch(m.spinner.Tick, m.nextElapsedTickCmd(), waitForEventCmd(m.runSeq, m.eventCh))
 
 	case approvalArmedMsg:
 		if m.state != StateApproval || msg.runID != m.runSeq || msg.approvalID != m.approvalSeq {
@@ -329,6 +318,8 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case StateApproval:
 			return m.handleApprovalKey(msg)
+		case StateModelPicker:
+			return m.handleModelPickerKey(msg)
 		}
 		return m.handleIdleKey(msg)
 	}
@@ -367,7 +358,7 @@ func (m AppModel) handleIdleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "enter", "ctrl+m":
-		if msg.Key().Mod == 0 {
+		if msg.Key().Mod&^lockKeyModMask == 0 {
 			m.exitHint = false
 			val, ok := m.composer.ResolveSubmit()
 			if !ok {
@@ -456,18 +447,8 @@ func (m AppModel) handleAppEvent(msg appEventMsg) (tea.Model, tea.Cmd) {
 	case AppEventApproval:
 		return m.handleApprovalEvent(ev.Approval, nextEvent)
 
-	case AppEventExec:
-		m.execActive = true
-		execCmd := tea.Exec(&funcExecCommand{fn: ev.ExecFn}, func(err error) tea.Msg {
-			if ev.ExecDone != nil {
-				ev.ExecDone <- err
-			}
-			return execFinishedMsg{runID: msg.runID}
-		})
-		if partial := m.takeStream(); partial != "" {
-			return m, tea.Sequence(tea.Println(FormatAssistantTurn(m.theme, partial, false, m.width)), execCmd)
-		}
-		return m, execCmd
+	case AppEventModelPicker:
+		return m.handleModelPickerEvent(ev.ModelPicker, nextEvent)
 
 	case AppEventTurnDone:
 		return m.finishTurn(ev)
@@ -480,6 +461,10 @@ func (m AppModel) finishTurn(ev AppEvent) (tea.Model, tea.Cmd) {
 	if m.pendingApproval != nil {
 		sendApprovalDecision(m.pendingApproval, ApprovalDenied)
 		m.pendingApproval = nil
+	}
+	if m.pendingPicker != nil {
+		sendModelPickResult(m.pendingPicker, ModelPickResult{Chosen: m.pendingPicker.Current, Changed: false})
+		m.pendingPicker = nil
 	}
 	m.approvalArmed = false
 	if m.turnCancel != nil {
@@ -504,7 +489,6 @@ func (m AppModel) finishTurn(ev AppEvent) (tea.Model, tea.Cmd) {
 	}
 	m.state = StateIdle
 	m.cancelPending = false
-	m.execActive = false
 	m.status = ""
 	m.composer.SetPlaceholder(idlePlaceholder)
 	m.composer.Focus()
