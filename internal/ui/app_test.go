@@ -637,3 +637,163 @@ func TestAppModelApprovalCtrlCAndTurnDoneSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestAppModelInlineModelPickerNavigationConfirmAndCancel(t *testing.T) {
+	models := []string{"model-a", "model-b", "model-c"}
+
+	t.Run("arrow_and_enter_selects_model", func(t *testing.T) {
+		m, _, release := startRunningAppForApproval(t)
+		defer close(release)
+		defer close(m.stopCh)
+
+		respCh := make(chan ModelPickResult, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventModelPicker,
+				ModelPicker: &ModelPickerPrompt{
+					Models:   models,
+					Current:  "model-b",
+					Response: respCh,
+				},
+			},
+		})
+		if m.State() != StateModelPicker {
+			t.Fatalf("state = %v, want StateModelPicker", m.State())
+		}
+		v := m.View()
+		if v.AltScreen || v.Cursor != nil {
+			t.Fatalf("picker view must be inline with nil cursor: alt=%v cur=%v", v.AltScreen, v.Cursor)
+		}
+		if !strings.Contains(v.Content, "▸ 2. model-b (current)") {
+			t.Fatalf("picker did not highlight current model:\n%s", v.Content)
+		}
+
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyDown})
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+		if m.State() != StateRunning {
+			t.Fatalf("state after confirm = %v, want StateRunning", m.State())
+		}
+		got := <-respCh
+		if !got.Changed || got.Chosen != "model-c" {
+			t.Fatalf("pick result = %+v, want {model-c true}", got)
+		}
+	})
+
+	t.Run("digit_jump_and_esc_and_ctrlc_and_turndone", func(t *testing.T) {
+		m, _, release := startRunningAppForApproval(t)
+		defer close(release)
+		defer close(m.stopCh)
+
+		respCh := make(chan ModelPickResult, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventModelPicker,
+				ModelPicker: &ModelPickerPrompt{
+					Models:   models,
+					Current:  "model-b",
+					Response: respCh,
+				},
+			},
+		})
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: '1', Text: "1", Mod: tea.ModNumLock})
+		got := <-respCh
+		if !got.Changed || got.Chosen != "model-a" {
+			t.Fatalf("digit 1 jump = %+v, want {model-a true}", got)
+		}
+
+		respEsc := make(chan ModelPickResult, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventModelPicker,
+				ModelPicker: &ModelPickerPrompt{
+					Models:   models,
+					Current:  "model-b",
+					Response: respEsc,
+				},
+			},
+		})
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+		gotEsc := <-respEsc
+		if gotEsc.Changed || gotEsc.Chosen != "model-b" {
+			t.Fatalf("Esc cancel = %+v, want {model-b false}", gotEsc)
+		}
+
+		respCtrlC := make(chan ModelPickResult, 1)
+		m, _ = sendAppMsg(m, appEventMsg{
+			runID: m.runSeq,
+			ev: AppEvent{
+				Kind: AppEventModelPicker,
+				ModelPicker: &ModelPickerPrompt{
+					Models:   models,
+					Current:  "model-b",
+					Response: respCtrlC,
+				},
+			},
+		})
+		m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		if !m.CancelPending() {
+			t.Fatal("Ctrl+C in model picker must mark CancelPending")
+		}
+		gotCC := <-respCtrlC
+		if gotCC.Changed {
+			t.Fatalf("Ctrl+C pick result must be unchanged, got %+v", gotCC)
+		}
+	})
+}
+
+func TestAppModelNoColorZeroANSIAllStatesAndNumLockSubmit(t *testing.T) {
+	m := NewAppModel(context.Background(), Theme{Color: false}, PromptMeta{Model: "m1", Workdir: "work", Mode: "plan", Sandbox: "bwrap", Turns: 2, Tokens: 100, ExactTokens: true}, 80, nil)
+	defer close(m.stopCh)
+
+	if strings.Contains(m.View().Content, "\x1b") {
+		t.Fatalf("NO_COLOR idle view leaked ANSI: %q", m.View().Content)
+	}
+
+	m = typeAppText(m, "hello")
+	m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModNumLock})
+	if m.State() != StateRunning {
+		t.Fatalf("NumLock Enter must submit, got state %v", m.State())
+	}
+	if strings.Contains(m.View().Content, "\x1b") {
+		t.Fatalf("NO_COLOR running view leaked ANSI: %q", m.View().Content)
+	}
+
+	respApp := make(chan ApprovalDecision, 1)
+	m, _ = sendAppMsg(m, appEventMsg{
+		runID: m.runSeq,
+		ev: AppEvent{
+			Kind: AppEventApproval,
+			Approval: &ApprovalPrompt{
+				Tool:        "run_command",
+				Proposal:    "echo hi",
+				AllowAlways: true,
+				Response:    respApp,
+			},
+		},
+	})
+	if strings.Contains(m.View().Content, "\x1b") {
+		t.Fatalf("NO_COLOR approval view leaked ANSI: %q", m.View().Content)
+	}
+
+	m, _ = sendAppMsg(m, approvalArmedMsg{runID: m.runSeq, approvalID: m.approvalSeq})
+	m, _ = sendAppMsg(m, tea.KeyPressMsg{Code: 'n', Text: "n"})
+
+	respPick := make(chan ModelPickResult, 1)
+	m, _ = sendAppMsg(m, appEventMsg{
+		runID: m.runSeq,
+		ev: AppEvent{
+			Kind: AppEventModelPicker,
+			ModelPicker: &ModelPickerPrompt{
+				Models:   []string{"m1", "m2"},
+				Current:  "m1",
+				Response: respPick,
+			},
+		},
+	})
+	if strings.Contains(m.View().Content, "\x1b") {
+		t.Fatalf("NO_COLOR model picker view leaked ANSI: %q", m.View().Content)
+	}
+}
