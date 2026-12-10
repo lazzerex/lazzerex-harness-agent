@@ -240,3 +240,72 @@ func TestTUISinkRequestApprovalInlineEventAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestRunInteractiveModelPickerInlineEventsAndCancel(t *testing.T) {
+	ag := &Agent{
+		Model: "model-a",
+		Provider: &mockProvider{
+			model:  "model-a",
+			models: []string{"model-a", "model-b"},
+		},
+	}
+
+	var printed []string
+	runInteractiveModelPicker(context.Background(), ag, ui.Theme{Color: false}, func(ev ui.AppEvent) {
+		switch ev.Kind {
+		case ui.AppEventModelPicker:
+			if ev.ModelPicker == nil || len(ev.ModelPicker.Models) != 2 {
+				t.Fatalf("unexpected model picker event: %+v", ev)
+			}
+			ev.ModelPicker.Response <- ui.ModelPickResult{Chosen: "model-b", Changed: true}
+		case ui.AppEventPrint:
+			printed = append(printed, ev.Text)
+		}
+	})
+	if ag.ActiveModel() != "model-b" {
+		t.Fatalf("ActiveModel = %q, want model-b", ag.ActiveModel())
+	}
+	if len(printed) != 1 || !strings.Contains(printed[0], "Model switched to: model-b") {
+		t.Fatalf("unexpected switch print: %v", printed)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runInteractiveModelPicker(ctx, ag, ui.Theme{Color: false}, func(ev ui.AppEvent) {
+		if ev.Kind == ui.AppEventModelPicker {
+			cancel()
+		}
+	})
+	if ag.ActiveModel() != "model-b" {
+		t.Fatalf("cancelled picker changed model to %q", ag.ActiveModel())
+	}
+}
+
+func TestRunChatLoopNonTTYPlainFallbackAndNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("TERM", "dumb")
+
+	var out bytes.Buffer
+	ag := &Agent{
+		Workdir:  t.TempDir(),
+		MaxSteps: 4,
+		Model:    "model-a",
+		Provider: &mockProvider{
+			model:  "model-a",
+			models: []string{"model-a", "model-b"},
+		},
+	}
+
+	script := strings.NewReader("/help\n/mode plan\n/status\n/model\n/exit\n")
+	if err := RunChatLoop(context.Background(), ag, script, &out); err != nil {
+		t.Fatalf("RunChatLoop non-TTY failed: %v", err)
+	}
+	got := out.String()
+	if strings.Contains(got, "\x1b") {
+		t.Fatalf("non-TTY NO_COLOR output leaked ANSI escapes: %q", got)
+	}
+	for _, want := range []string{"Help", "Mode switched to: plan (read-only)", "[plan]", "Current model: model-a", "model-b"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("non-TTY output missing %q:\n%s", want, got)
+		}
+	}
+}
